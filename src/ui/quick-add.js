@@ -4,17 +4,24 @@ import { formatCOP, formatInputDigitsCOP, parseCOPInput } from '../core/currency
 import { parseUtterance } from '../core/voice-parser.js';
 import { createSpeechController, isSpeechSupported } from '../services/speech.js';
 import {
+  createAccount,
   createSubmissionToken,
   getState,
   saveTransaction,
   saveTransactionsBatch,
+  toggleAccountHidden,
 } from '../services/state.js';
 import { escapeHtml, icon } from './icons.js';
 import { confirmDialog, openSheet } from './sheet.js';
 import { showToast } from './toast.js';
 
-function getCategoriesForType(categories, type) {
-  return categories.filter((c) => c.type === type);
+function getCategoriesForType(categories, type, includeId = null) {
+  return categories.filter((c) => c.type === type && (!c.hidden || c.id === includeId));
+}
+
+function getSelectableAccounts(accounts, includeIds = []) {
+  const keep = new Set(includeIds.filter(Boolean));
+  return accounts.filter((a) => !a.hidden || keep.has(a.id));
 }
 
 /**
@@ -29,11 +36,18 @@ export function openQuickAddSheet({
   const isEditing = Boolean(editingTx);
   const baseTx = editingTx || duplicateFromTx || null;
   const submissionToken = createSubmissionToken();
+  const visibleAccountsInit = st.accounts.filter((a) => !a.hidden);
+  const fallbackAccId = visibleAccountsInit[0]?.id || st.accounts[0]?.id || 'efectivo';
 
   let activeMode = isEditing ? 'manual' : mode;
   let txType = baseTx?.type || 'expense';
-  let selectedAccountId = baseTx?.accountId || st.settings.lastUsedAccountId || st.settings.defaultAccountId || 'efectivo';
-  let selectedToAccountId = baseTx?.toAccountId || (selectedAccountId === 'banco' ? 'nequi' : 'banco');
+  let selectedAccountId = baseTx?.accountId
+    || (visibleAccountsInit.some((a) => a.id === st.settings.lastUsedAccountId) ? st.settings.lastUsedAccountId : null)
+    || (visibleAccountsInit.some((a) => a.id === st.settings.defaultAccountId) ? st.settings.defaultAccountId : null)
+    || fallbackAccId;
+  let selectedToAccountId = baseTx?.toAccountId
+    || visibleAccountsInit.find((a) => a.id !== selectedAccountId)?.id
+    || fallbackAccId;
   let selectedCategoryId = baseTx?.categoryId
     || (txType === 'income' ? st.settings.lastUsedIncomeCategoryId : st.settings.lastUsedExpenseCategoryId)
     || (txType === 'income' ? 'salario' : 'alimentacion');
@@ -69,8 +83,18 @@ export function openQuickAddSheet({
   function render() {
     const currentState = getState();
     const accounts = currentState.accounts;
+    const selectableAccounts = getSelectableAccounts(accounts, [
+      baseTx?.accountId,
+      baseTx?.toAccountId,
+      selectedAccountId,
+      selectedToAccountId,
+    ]);
     const allCategories = currentState.categories;
-    const filteredCategories = getCategoriesForType(allCategories, txType === 'transfer' ? 'expense' : txType);
+    const filteredCategories = getCategoriesForType(
+      allCategories,
+      txType === 'transfer' ? 'expense' : txType,
+      baseTx?.categoryId || null
+    );
 
     if (txType !== 'transfer' && !filteredCategories.some((c) => c.id === selectedCategoryId)) {
       selectedCategoryId = filteredCategories[0]?.id || (txType === 'income' ? 'otros_ingresos' : 'otros_gastos');
@@ -96,12 +120,12 @@ export function openQuickAddSheet({
         </button>
       `).join('');
 
-      const accountOptions = accounts.map((a) => `
-        <option value="${escapeHtml(a.id)}" ${selectedAccountId === a.id ? 'selected' : ''}>${escapeHtml(a.name)}</option>
+      const accountOptions = selectableAccounts.map((a) => `
+        <option value="${escapeHtml(a.id)}" ${selectedAccountId === a.id ? 'selected' : ''}>${escapeHtml(a.name)}${a.hidden ? ' (oculta)' : ''}</option>
       `).join('');
 
-      const toAccountOptions = accounts.map((a) => `
-        <option value="${escapeHtml(a.id)}" ${selectedToAccountId === a.id ? 'selected' : ''}>${escapeHtml(a.name)}</option>
+      const toAccountOptions = selectableAccounts.map((a) => `
+        <option value="${escapeHtml(a.id)}" ${selectedToAccountId === a.id ? 'selected' : ''}>${escapeHtml(a.name)}${a.hidden ? ' (oculta)' : ''}</option>
       `).join('');
 
       const categoryMarkup = txType === 'transfer' ? '' : `
@@ -113,7 +137,7 @@ export function openQuickAddSheet({
                 <span class="cat-tile-icon" style="background:${escapeHtml(c.color)}1C;color:${escapeHtml(c.color)}">
                   ${icon(c.icon, { size: 16 })}
                 </span>
-                <span class="cat-tile-name">${escapeHtml(c.name)}</span>
+                <span class="cat-tile-name">${escapeHtml(c.name)}${c.hidden ? ' (oculta)' : ''}</span>
               </button>
             `).join('')}
           </div>
@@ -253,15 +277,16 @@ export function openQuickAddSheet({
 
   function renderDraftCard(item, idx, accounts, allCategories) {
     const typeLabel = item.type === 'income' ? 'Ingreso' : item.type === 'transfer' ? 'Transferencia' : 'Gasto';
-    const cats = getCategoriesForType(allCategories, item.type === 'transfer' ? 'expense' : item.type);
+    const cats = getCategoriesForType(allCategories, item.type === 'transfer' ? 'expense' : item.type, item.categoryId);
+    const selectableAccounts = getSelectableAccounts(accounts, [item.accountId, item.toAccountId]);
     const catOptions = cats.map((c) => `
-      <option value="${escapeHtml(c.id)}" ${item.categoryId === c.id ? 'selected' : ''}>${escapeHtml(c.name)}</option>
+      <option value="${escapeHtml(c.id)}" ${item.categoryId === c.id ? 'selected' : ''}>${escapeHtml(c.name)}${c.hidden ? ' (oculta)' : ''}</option>
     `).join('');
-    const acctOptions = accounts.map((a) => `
-      <option value="${escapeHtml(a.id)}" ${item.accountId === a.id ? 'selected' : ''}>${escapeHtml(a.name)}</option>
+    const acctOptions = selectableAccounts.map((a) => `
+      <option value="${escapeHtml(a.id)}" ${item.accountId === a.id ? 'selected' : ''}>${escapeHtml(a.name)}${a.hidden ? ' (oculta)' : ''}</option>
     `).join('');
-    const toAcctOptions = accounts.map((a) => `
-      <option value="${escapeHtml(a.id)}" ${item.toAccountId === a.id ? 'selected' : ''}>${escapeHtml(a.name)}</option>
+    const toAcctOptions = selectableAccounts.map((a) => `
+      <option value="${escapeHtml(a.id)}" ${item.toAccountId === a.id ? 'selected' : ''}>${escapeHtml(a.name)}${a.hidden ? ' (oculta)' : ''}</option>
     `).join('');
 
     const learnedBadge = item.learnedMatch
@@ -270,18 +295,42 @@ export function openQuickAddSheet({
         ? `<span class="badge badge-danger">Falta monto</span>`
         : '';
 
+    const reviewAccountBadge = item.accountWarning
+      ? `<span class="badge badge-warning">Revisar cuenta</span>`
+      : '';
+
+    const accountWarningBanner = item.accountWarning ? `
+      <div class="alert-banner is-warning" data-account-warning="${idx}" style="padding:10px 11px;">
+        <div class="alert-content">
+          <span class="alert-icon">${icon('alert', { size: 16 })}</span>
+          <div>
+            <p class="alert-sub" style="margin-top:0;font-weight:600;">${escapeHtml(item.accountWarning)}</p>
+            <div class="inline-warning-actions">
+              ${item.unknownAccountReason === 'missing' && item.unknownAccountName ? `
+                <button type="button" class="alert-btn" data-create-unknown-account="${idx}">Crear cuenta "${escapeHtml(item.unknownAccountName)}"</button>
+              ` : item.unknownAccountReason === 'hidden' && item.unknownAccountId ? `
+                <button type="button" class="alert-btn" data-show-hidden-account="${idx}">Mostrar cuenta</button>
+              ` : ''}
+            </div>
+          </div>
+        </div>
+      </div>
+    ` : '';
+
     return `
       <div class="preview-card" data-draft-idx="${idx}">
         <div class="preview-card-head">
-          <div style="display:flex;align-items:center;gap:6px;min-width:0;">
+          <div style="display:flex;align-items:center;gap:6px;min-width:0;flex-wrap:wrap;">
             <span class="badge ${item.type === 'income' ? 'badge-ok' : item.type === 'transfer' ? 'badge-info' : 'badge-danger'}">${escapeHtml(typeLabel)}</span>
             ${learnedBadge}
+            ${reviewAccountBadge}
           </div>
           <button type="button" class="card-link" data-remove-draft="${idx}" aria-label="Quitar movimiento">
             ${icon('trash', { size: 16 })}
           </button>
         </div>
         <p class="preview-source">"${escapeHtml(item.sourceClause)}"</p>
+        ${accountWarningBanner}
         <div class="field-row-2">
           <div class="field">
             <label class="field-label">Tipo</label>
@@ -472,6 +521,7 @@ export function openQuickAddSheet({
       defaultAccountId: currentState.settings.lastUsedAccountId || currentState.settings.defaultAccountId || 'efectivo',
       learnedRules: currentState.learnedRules,
       categories: currentState.categories,
+      accounts: currentState.accounts,
     });
     parsedDrafts = res.items;
     if (res.warnings.length > 0) {
@@ -545,6 +595,53 @@ export function openQuickAddSheet({
       runParse();
     });
 
+    sheet.bodyEl.querySelectorAll('[data-create-unknown-account]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const idx = Number(btn.getAttribute('data-create-unknown-account'));
+        const draft = parsedDrafts[idx];
+        if (!draft || !draft.unknownAccountName) return;
+        const targetName = draft.unknownAccountName;
+        const res = await createAccount({ name: targetName, color: '#0891B2', icon: 'wallet', initialBalance: 0 });
+        if (res.status === 'saved') {
+          for (const d of parsedDrafts) {
+            if (d.unknownAccountReason === 'missing' && d.unknownAccountName?.toLowerCase() === targetName.toLowerCase()) {
+              d.accountId = res.account.id;
+              d.accountWarning = null;
+              d.unknownAccountName = null;
+              d.unknownAccountReason = null;
+            }
+          }
+          showToast(`Cuenta "${res.account.name}" creada`, { type: 'success' });
+          render();
+        } else {
+          showToast(res.errors?.[0] || 'No se pudo crear la cuenta', { type: 'error' });
+        }
+      });
+    });
+
+    sheet.bodyEl.querySelectorAll('[data-show-hidden-account]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const idx = Number(btn.getAttribute('data-show-hidden-account'));
+        const draft = parsedDrafts[idx];
+        if (!draft || !draft.unknownAccountId) return;
+        const targetId = draft.unknownAccountId;
+        const res = await toggleAccountHidden(targetId);
+        if (res.status === 'saved') {
+          for (const d of parsedDrafts) {
+            if (d.unknownAccountReason === 'hidden' && d.unknownAccountId === targetId) {
+              d.accountId = targetId;
+              d.accountWarning = null;
+              d.unknownAccountName = null;
+              d.unknownAccountReason = null;
+              d.unknownAccountId = null;
+            }
+          }
+          showToast(`Cuenta "${res.account.name}" visible otra vez`, { type: 'success' });
+          render();
+        }
+      });
+    });
+
     sheet.bodyEl.querySelectorAll('[data-remove-draft]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const idx = Number(btn.getAttribute('data-remove-draft'));
@@ -568,13 +665,23 @@ export function openQuickAddSheet({
           draft.type = field.value;
           if (draft.type === 'transfer') {
             draft.categoryId = TRANSFER_CATEGORY_ID;
-            draft.toAccountId = draft.accountId === 'banco' ? 'nequi' : 'banco';
+            const vis = getState().accounts.filter((a) => !a.hidden);
+            draft.toAccountId = vis.find((a) => a.id !== draft.accountId)?.id || draft.accountId;
           } else {
             const cats = getCategoriesForType(getState().categories, draft.type);
             draft.categoryId = cats[0]?.id || (draft.type === 'income' ? 'otros_ingresos' : 'otros_gastos');
             draft.toAccountId = null;
           }
           render();
+        } else if (key === 'accountId') {
+          draft.accountId = field.value;
+          if (draft.accountWarning) {
+            draft.accountWarning = null;
+            draft.unknownAccountName = null;
+            draft.unknownAccountReason = null;
+            draft.unknownAccountId = null;
+            render();
+          }
         } else {
           draft[key] = field.value;
         }

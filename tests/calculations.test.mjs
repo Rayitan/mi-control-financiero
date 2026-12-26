@@ -18,27 +18,35 @@ import {
 
 describe('calculateAccountBalances', () => {
   it('computes initial balances, income, expense, and keeps total invariant under transfers', () => {
+    const byId = Object.fromEntries(DEFAULT_ACCOUNTS.map((a) => [a.id, a]));
     const accounts = [
-      { ...DEFAULT_ACCOUNTS[0], initialBalance: 50000 }, // efectivo
-      { ...DEFAULT_ACCOUNTS[1], initialBalance: 100000 }, // nequi
-      { ...DEFAULT_ACCOUNTS[2], initialBalance: 1000000 }, // banco
+      { ...byId.efectivo, initialBalance: 50000 },
+      { ...byId.nequi, initialBalance: 100000 },
+      { ...byId.daviplata, initialBalance: 25000 },
+      { ...byId.banco, initialBalance: 1000000 },
     ];
     const transactions = [
       { id: '1', type: 'income', amount: 2000000, accountId: 'banco', categoryId: 'salario', date: '2026-12-01' },
       { id: '2', type: 'expense', amount: 15000, accountId: 'nequi', categoryId: 'alimentacion', date: '2026-12-02' },
       { id: '3', type: 'expense', amount: 8000, accountId: 'efectivo', categoryId: 'transporte', date: '2026-12-02' },
       { id: '4', type: 'transfer', amount: 300000, accountId: 'banco', toAccountId: 'nequi', date: '2026-12-03' },
+      { id: '5', type: 'transfer', amount: 50000, accountId: 'nequi', toAccountId: 'daviplata', date: '2026-12-04' },
     ];
 
     const res = calculateAccountBalances(accounts, transactions);
     assert.equal(res.byAccount.efectivo, 42000);
-    assert.equal(res.byAccount.nequi, 385000);
+    assert.equal(res.byAccount.nequi, 335000);
+    assert.equal(res.byAccount.daviplata, 75000);
     assert.equal(res.byAccount.banco, 2700000);
-    assert.equal(res.totalBalance, 3127000);
+    assert.equal(res.totalBalance, 3152000);
 
-    // Without transfer total must be identical
-    const withoutTransfer = calculateAccountBalances(accounts, transactions.slice(0, 3));
-    assert.equal(withoutTransfer.totalBalance, res.totalBalance);
+    // Without transfers total must be identical
+    const withoutTransfers = calculateAccountBalances(accounts, transactions.slice(0, 3));
+    assert.equal(withoutTransfers.totalBalance, res.totalBalance);
+
+    // Hidden accounts still count toward totalBalance
+    const withHidden = accounts.map((a) => (a.id === 'daviplata' ? { ...a, hidden: true } : a));
+    assert.equal(calculateAccountBalances(withHidden, transactions).totalBalance, res.totalBalance);
   });
 });
 

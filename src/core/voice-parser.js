@@ -1,4 +1,4 @@
-import { DEFAULT_CATEGORIES, TRANSFER_CATEGORY_ID } from './constants.js';
+import { DEFAULT_ACCOUNTS, DEFAULT_CATEGORIES, TRANSFER_CATEGORY_ID } from './constants.js';
 import {
   SPANISH_MONTH_INDEX,
   addDays,
@@ -82,28 +82,77 @@ const NUMBER_WORD_LIST = [
 ];
 const NUMBER_WORD_RE = NUMBER_WORD_LIST.sort((a, b) => b.length - a.length).join('|');
 
-const ACCOUNT_PATTERNS = [
-  { id: 'nequi', re: /\b(?:nequi|neki|nekui|nequí)\b/i },
-  {
-    id: 'efectivo',
-    re: /\b(?:efectivo|cash|plata\s+en\s+mano|en\s+mano|billete|billetes|monedas)\b/i,
-  },
-  {
-    id: 'banco',
-    re: /\b(?:bancolombia|davivienda|bbva|banco\s+de\s+bogota|bogota|scotiabank|colpatria|itau|occidente|av\s+villas|caja\s+social|banco|nubank|nu\b|lulo|rappipay|tarjeta(?:\s+de\s+(?:debito|credito))?|debito|credito|pse)\b/i,
-  },
-];
+const BUILTIN_ACCOUNT_ALIASES = Object.freeze({
+  efectivo: ['efectivo', 'cash', 'plata en mano', 'en mano', 'billete', 'billetes', 'monedas'],
+  nequi: ['nequi', 'neki', 'nekui'],
+  daviplata: ['daviplata', 'davi plata'],
+  banco: ['banco', 'tarjeta', 'tarjeta de debito', 'tarjeta de credito', 'debito', 'credito', 'pse'],
+});
+
+const KNOWN_FINANCIAL_PROVIDERS = Object.freeze([
+  { label: 'Bancolombia', aliases: ['bancolombia'] },
+  { label: 'Davivienda', aliases: ['davivienda'] },
+  { label: 'Banco de Bogotá', aliases: ['banco de bogota'] },
+  { label: 'BBVA', aliases: ['bbva'] },
+  { label: 'Scotiabank', aliases: ['scotiabank', 'colpatria'] },
+  { label: 'Itaú', aliases: ['itau'] },
+  { label: 'Banco de Occidente', aliases: ['occidente'] },
+  { label: 'AV Villas', aliases: ['av villas'] },
+  { label: 'Caja Social', aliases: ['caja social'] },
+  { label: 'Nu', aliases: ['nubank', 'nu'] },
+  { label: 'Lulo', aliases: ['lulo bank', 'lulo'] },
+  { label: 'RappiPay', aliases: ['rappipay'] },
+  { label: 'Ualá', aliases: ['uala'] },
+  { label: 'Movii', aliases: ['movii'] },
+  { label: 'Dale', aliases: ['dale'] },
+  { label: 'PayPal', aliases: ['paypal'] },
+  { label: 'Mercado Pago', aliases: ['mercado pago'] },
+  { label: 'Falabella', aliases: ['falabella'] },
+  { label: 'Pibank', aliases: ['pibank'] },
+  { label: 'Bold', aliases: ['bold'] },
+  { label: 'Wise', aliases: ['wise'] },
+  { label: 'Revolut', aliases: ['revolut'] },
+  { label: 'Global66', aliases: ['global66'] },
+  { label: 'Binance', aliases: ['binance'] },
+  { label: 'Daviplata', aliases: ['daviplata', 'davi plata'] },
+  { label: 'Nequi', aliases: ['nequi', 'neki', 'nekui'] },
+]);
+
+const NOT_ACCOUNT_WORDS = new Set([
+  'queso', 'pollo', 'carne', 'jugo', 'leche', 'papa', 'papas', 'arroz', 'huevo', 'huevos',
+  'aguacate', 'aji', 'salsa', 'gaseosa', 'agua', 'cafe', 'tinto', 'pan', 'chocolate', 'arepa',
+  'arepas', 'empanada', 'empanadas', 'ensalada', 'sopa', 'postre', 'helado', 'amigos', 'amigo',
+  'familia', 'novia', 'novio', 'esposa', 'esposo', 'mama', 'hijos', 'hijo', 'hija', 'descuento',
+  'propina', 'domicilio', 'envio', 'iva', 'todo', 'toda', 'todos', 'hielo', 'limon', 'azucar',
+  'sal', 'chicharron', 'tocineta', 'jamon', 'suero', 'hogao', 'miel', 'mantequilla', 'fresa',
+  'banano', 'mora', 'lulo', 'mango', 'guaro', 'cerveza', 'pola', 'vino', 'mi', 'tu', 'su',
+  'un', 'una', 'el', 'la', 'los', 'las', 'ese', 'esa', 'esto', 'eso', 'mucho', 'poco',
+]);
 
 const EXPENSE_KEYWORDS = [
   {
     categoryId: 'alimentacion',
     words: [
-      'almuerzo', 'almorce', 'desayuno', 'desayune', 'cena', 'cene', 'comida', 'once', 'onces',
-      'corrientazo', 'ejecutivo', 'restaurante', 'cafe', 'tinto', 'capuchino', 'pan', 'panaderia',
-      'arepa', 'empanada', 'hamburguesa', 'pizza', 'pollo', 'sushi', 'helado', 'postre', 'jugo',
-      'gaseosa', 'cerveza', 'cervezas', 'pola', 'polas', 'domicilio', 'rappi', 'didi food',
-      'cafeteria', 'salchipapa', 'perro caliente', 'chuzo', 'taco', 'tacos', 'bocadillo', 'snack',
-      'merienda', 'dulce', 'chocolate', 'bebida', 'agua', 'tintico',
+      'almuerzo', 'almuerzos', 'almorce', 'desayuno', 'desayunos', 'desayune', 'cena', 'cenas',
+      'cene', 'comida', 'comidas', 'once', 'onces', 'corrientazo', 'ejecutivo', 'restaurante',
+      'cafe', 'cafes', 'tinto', 'tintos', 'tintico', 'capuchino', 'pan', 'panes', 'panaderia',
+      'arepa', 'arepas', 'arepa de huevo', 'arepa rellena', 'empanada', 'empanadas',
+      'bunuelo', 'bunuelos', 'pandebono', 'pandebonos', 'pan de bono', 'almojabana', 'almojabanas',
+      'pandeyuca', 'pan de yuca', 'achira', 'achiras', 'tamal', 'tamales', 'lechona',
+      'bandeja paisa', 'sancocho', 'ajiaco', 'mondongo', 'caldo', 'changua', 'patacon', 'patacones',
+      'papa rellena', 'carimanola', 'aborrajado', 'pastel', 'pasteles', 'pastel de pollo',
+      'dedito', 'deditos', 'palito de queso', 'envuelto', 'oblea', 'obleas', 'cholado', 'salpicon',
+      'mazamorra', 'aguapanela', 'aromatica', 'limonada', 'malteada', 'granizado',
+      'hamburguesa', 'hamburguesas', 'pizza', 'pizzas', 'pollo', 'sushi', 'helado', 'helados',
+      'postre', 'postres', 'jugo', 'jugos', 'gaseosa', 'gaseosas', 'cerveza', 'cervezas',
+      'pola', 'polas', 'domicilio', 'rappi', 'didi food', 'uber eats', 'cafeteria',
+      'salchipapa', 'salchipapas', 'perro', 'perros', 'perro caliente', 'perros calientes',
+      'chuzo', 'chuzos', 'picada', 'asado', 'parrilla', 'broaster', 'alitas',
+      'sandwich', 'sanduche', 'burrito', 'burritos', 'taco', 'tacos', 'ramen', 'pasta',
+      'lasana', 'arroz chino', 'torta', 'ponque', 'brownie', 'galleta', 'galletas',
+      'bocadillo', 'snack', 'mecato', 'refrigerio', 'pasabocas', 'merienda', 'dulce',
+      'chocolate', 'bebida', 'agua', 'botella de agua',
+      'frisby', 'tostao', 'juan valdez', 'crepes', 'corral', 'el corral',
     ],
   },
   {
@@ -134,7 +183,9 @@ const EXPENSE_KEYWORDS = [
   {
     categoryId: 'servicios',
     words: [
-      'luz', 'energia', 'enel', 'epm', 'agua', 'acueducto', 'gas', 'vanti', 'internet', 'wifi',
+      'luz', 'energia', 'enel', 'epm', 'agua', 'acueducto', 'recibo agua', 'recibo del agua',
+      'recibo de agua', 'factura agua', 'factura del agua', 'servicio de agua',
+      'gas', 'vanti', 'internet', 'wifi',
       'claro', 'movistar', 'tigo', 'wom', 'celular', 'plan', 'recarga', 'minutos', 'telefono',
       'netflix', 'spotify', 'disney', 'hbo', 'max', 'prime', 'youtube', 'icloud', 'suscripcion',
       'servicios', 'recibo', 'factura', 'chatgpt',
@@ -435,15 +486,19 @@ export function parseMoneyAmount(text) {
     return { amount, matchedText: match[0], cleanedText: cleaned };
   };
 
-  // 1. "millón y medio" / "un millón y medio" / "dos millones y medio" / "N palo(s) y medio"
+  // 1. "millón y medio" / "mil y medio" / "una luca y media" / "dos mil y medio" / "N palo(s) y medio"
   const numWordPart = `(?:(?:${NUMBER_WORD_RE})(?:\\s+y\\s+(?:${NUMBER_WORD_RE}))?|\\d+(?:[.,]\\d+)?)`;
+  const subThousandPart = `(?:\\d{1,3}|(?:${NUMBER_WORD_RE})(?:\\s+(?:y\\s+)?(?:${NUMBER_WORD_RE})){0,2})`;
   let res = tryMatch(
-    new RegExp(`\\b(?:(${numWordPart})\\s+)?(mill[oó]n(?:es)?|palo(?:s)?)\\s+y\\s+medi[oa]\\b`, 'i'),
+    new RegExp(`\\b(?:(${numWordPart})\\s+)?(mill[oó]n(?:es)?|palo(?:s)?|mil|luca(?:s)?)\\s+y\\s+medi[oa]\\b`, 'i'),
     (m) => {
       const base = m[1]
         ? (/^\d/.test(m[1]) ? parseNumericToken(m[1]) : parseSpanishUnder1000(m[1]))
         : 1;
-      return base ? (base + 0.5) * 1_000_000 : NaN;
+      if (!base) return NaN;
+      const unit = stripAccents(m[2]).toLowerCase();
+      const mult = (unit.startsWith('millon') || unit.startsWith('palo')) ? 1_000_000 : 1_000;
+      return (base + 0.5) * mult;
     }
   );
   if (res) return res;
@@ -455,30 +510,36 @@ export function parseMoneyAmount(text) {
   });
   if (res) return res;
 
-  // 3. Compound millions + thousands: "dos millones quinientos mil" or "1 millón 200 mil" or "2 millones 500"
+  // 3. Compound millions + thousands: "dos millones quinientos mil", "millón quinientos", "millón 500"
   res = tryMatch(
-    new RegExp(`\\b(${numWordPart})\\s+(?:mill[oó]n(?:es)?|palo(?:s)?)\\s+(?:con\\s+)?(${numWordPart})(?:\\s+(?:mil|lucas?|lks?))?\\b`, 'i'),
+    new RegExp(`\\b(?:(${numWordPart})\\s+)?(?:mill[oó]n(?:es)?|palo(?:s)?)\\s+(?:(?:con|y)\\s+)?(${numWordPart})(?:\\s+(?:mil|lucas?|lks?))?\\b`, 'i'),
     (m) => {
-      const millions = /^\d/.test(m[1]) ? parseNumericToken(m[1]) : parseSpanishUnder1000(m[1]);
+      const millions = m[1]
+        ? (/^\d/.test(m[1]) ? parseNumericToken(m[1]) : parseSpanishUnder1000(m[1]))
+        : 1;
       const extra = /^\d/.test(m[2]) ? parseNumericToken(m[2]) : parseSpanishUnder1000(m[2]);
-      if (!millions || extra === null || Number.isNaN(extra)) return NaN;
+      if (!millions || extra === null || Number.isNaN(extra) || extra <= 0) return NaN;
+      const firstWord = stripAccents(m[2]).toLowerCase().split(/\s+/)[0];
+      if (firstWord === 'un' || firstWord === 'una') return NaN;
       const extraValue = extra >= 1000 ? extra : extra * 1_000;
       return millions * 1_000_000 + extraValue;
     }
   );
   if (res) return res;
 
-  // 4. Compound thousands + hundreds: "tres mil quinientos" / "3 mil 500" / "15 mil 200" / "2 lucas y 500"
+  // 4. Compound thousands + hundreds: "mil quinientos", "mil doscientos", "mil 500", "mil ciento cincuenta", "tres mil quinientos", "3 mil 500"
   res = tryMatch(
-    new RegExp(`\\b(${numWordPart})\\s+(?:mil|lucas?|lks?)\\s+(?:(?:con|y)\\s+)?(\\d{1,3}|${NUMBER_WORD_RE})\\b`, 'i'),
+    new RegExp(`\\b(?:(${numWordPart})\\s+)?(?:mil|lucas?|lks?)\\s+(?:(?:con|y)\\s+)?(${subThousandPart})\\b`, 'i'),
     (m) => {
-      // Only treat trailing word/number as hundreds if it is truly numeric or hundred-word (e.g. quinientos/500),
-      // NOT "de" or unrelated nouns.
-      const thousands = /^\d/.test(m[1]) ? parseNumericToken(m[1]) : parseSpanishUnder1000(m[1]);
-      const rest = /^\d+$/.test(m[2]) ? Number(m[2]) : parseSpanishUnder1000(m[2]);
-      if (!thousands || rest === null || Number.isNaN(rest) || rest <= 0 || rest >= 1000) return NaN;
-      // Avoid matching "8 lucas un bus" where "un" precedes a noun
-      if (stripAccents(m[2]).toLowerCase() === 'un' || stripAccents(m[2]).toLowerCase() === 'una') return NaN;
+      const thousands = m[1]
+        ? (/^\d/.test(m[1]) ? parseNumericToken(m[1]) : parseSpanishUnder1000(m[1]))
+        : 1;
+      const restRaw = stripAccents(m[2]).trim();
+      const rest = /^\d+$/.test(restRaw) ? Number(restRaw) : parseSpanishUnder1000(restRaw);
+      // Reject counts like "10 mil dos empanadas" while preserving all Colombian coin tails ($50, $100, $200, $500...)
+      if (!thousands || rest === null || Number.isNaN(rest) || rest < 50 || rest >= 1000) return NaN;
+      const firstWord = restRaw.toLowerCase().split(/\s+/)[0];
+      if (firstWord === 'un' || firstWord === 'una') return NaN;
       return thousands * 1_000 + rest;
     }
   );
@@ -532,48 +593,276 @@ export function parseMoneyAmount(text) {
   return { amount: null, matchedText: '', cleanedText: original };
 }
 
-function detectAllAccounts(text) {
-  const hits = [];
-  for (const entry of ACCOUNT_PATTERNS) {
-    const match = entry.re.exec(text);
-    if (match) {
-      hits.push({ id: entry.id, index: match.index, text: match[0] });
-    }
-  }
-  hits.sort((a, b) => a.index - b.index);
-  return hits;
+function escapeRegExp(str) {
+  return String(str || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-function stripAccountMentions(text) {
-  let out = text;
-  // Remove prepositional account phrases like "con Nequi", "desde Bancolombia", "a Nequi", "en efectivo", "del banco"
-  const acctWords = '(?:nequi|neki|nekui|efectivo|cash|plata\\s+en\\s+mano|en\\s+mano|bancolombia|davivienda|bbva|banco\\s+de\\s+bogot[aá]|scotiabank|colpatria|ita[uú]|nubank|nu|lulo|rappipay|banco|tarjeta(?:\\s+de\\s+(?:d[eé]bito|cr[eé]dito))?|d[eé]bito|cr[eé]dito|pse)';
-  out = out.replace(
-    new RegExp(`\\b(?:con|desde|por|usando|pagando\\s+con|pagado\\s+con|en\\s+la\\s+cuenta\\s+de|de\\s+la\\s+cuenta\\s+de|de\\s+mi|del|de|a\\s+mi|al|a|en)\\s+(?:mi\\s+|la\\s+|el\\s+)?${acctWords}\\b`, 'gi'),
-    ' '
-  );
-  out = out.replace(new RegExp(`\\b${acctWords}\\b`, 'gi'), ' ');
+function buildPhraseRegex(phrase) {
+  const norm = normalizeText(phrase);
+  if (!norm) return null;
+  const pattern = norm.split(' ').map(escapeRegExp).join('\\s+');
+  return new RegExp(`(?:^|[^a-z0-9])(${pattern})(?=$|[^a-z0-9])`, 'gi');
+}
+
+function buildAccountAliasEntries(accounts = DEFAULT_ACCOUNTS) {
+  const entries = [];
+  for (const acc of accounts) {
+    if (!acc || !acc.id) continue;
+    const names = new Set();
+    const normName = normalizeText(acc.name);
+    if (normName) names.add(normName);
+    const aliases = BUILTIN_ACCOUNT_ALIASES[acc.id] || [];
+    for (const al of aliases) names.add(normalizeText(al));
+    for (const alias of names) {
+      if (!alias) continue;
+      entries.push({
+        account: acc,
+        id: acc.id,
+        name: acc.name,
+        hidden: Boolean(acc.hidden),
+        alias,
+        len: alias.length,
+      });
+    }
+  }
+  // Prefer longer aliases first (e.g. "tarjeta de credito" before "credito", "banco ahorro" before "banco")
+  entries.sort((a, b) => b.len - a.len);
+  return entries;
+}
+
+function normalizeForSpanMatch(text) {
+  // Replace accented precomposed chars 1:1 to preserve match indices on original text
+  return String(text || '')
+    .toLowerCase()
+    .replace(/[áàäâ]/g, 'a')
+    .replace(/[éèëê]/g, 'e')
+    .replace(/[íìïî]/g, 'i')
+    .replace(/[óòöô]/g, 'o')
+    .replace(/[úùüû]/g, 'u')
+    .replace(/ñ/g, 'n');
+}
+
+function detectAccountMentions(text, accounts = DEFAULT_ACCOUNTS) {
+  const normText = normalizeForSpanMatch(text);
+  const occupied = [];
+  const isOverlapping = (start, end) => occupied.some(([s, e]) => start < e && end > s);
+
+  const visibleAccounts = accounts.filter((a) => !a.hidden);
+  const hiddenAccounts = accounts.filter((a) => a.hidden);
+
+  const hits = [];
+
+  const scanEntries = (entries, kind) => {
+    for (const entry of entries) {
+      const re = buildPhraseRegex(entry.alias);
+      if (!re) continue;
+      let match;
+      while ((match = re.exec(normText)) !== null) {
+        const leadingOffset = match[0].indexOf(match[1]);
+        const start = match.index + leadingOffset;
+        const end = start + match[1].length;
+        if (isOverlapping(start, end)) continue;
+        occupied.push([start, end]);
+        hits.push({
+          kind, // 'visible' | 'hidden'
+          id: entry.id,
+          name: entry.name,
+          index: start,
+          end,
+          text: String(text).slice(start, end),
+        });
+      }
+    }
+  };
+
+  scanEntries(buildAccountAliasEntries(visibleAccounts), 'visible');
+  scanEntries(buildAccountAliasEntries(hiddenAccounts), 'hidden');
+
+  // Detect unknown known financial providers (e.g. PayPal, Nu, Bancolombia when not created)
+  const providerEntries = [];
+  for (const prov of KNOWN_FINANCIAL_PROVIDERS) {
+    for (const al of prov.aliases) {
+      providerEntries.push({ label: prov.label, alias: normalizeText(al), len: al.length });
+    }
+  }
+  providerEntries.sort((a, b) => b.len - a.len);
+
+  const unknownHits = [];
+  for (const prov of providerEntries) {
+    const re = buildPhraseRegex(prov.alias);
+    if (!re) continue;
+    let match;
+    while ((match = re.exec(normText)) !== null) {
+      const leadingOffset = match[0].indexOf(match[1]);
+      const start = match.index + leadingOffset;
+      const end = start + match[1].length;
+      if (isOverlapping(start, end)) continue;
+      occupied.push([start, end]);
+      unknownHits.push({
+        reason: 'missing',
+        name: prov.label,
+        index: start,
+        end,
+        stripPhrase: String(text).slice(start, end),
+      });
+    }
+  }
+
+  // Detect explicit account/wallet/card phrase: "con cuenta Viajes", "desde billetera Crypto", "en mi tarjeta Gold"
+  const explicitAcctRe = /(?:^|[\s,.;:!?])(?:(?:con|desde|por|usando|en|de|del|a|al)\s+)?(?:mi\s+|la\s+|el\s+)?(?:cuenta(?:\s+de)?|billetera(?:\s+de)?|tarjeta(?:\s+de)?)\s+([a-z0-9]+(?:\s+[a-z0-9]+)?)/gi;
+  let em;
+  while ((em = explicitAcctRe.exec(normText)) !== null) {
+    const fullStart = em.index;
+    const rawCandidate = em[1].trim();
+    const stopTail = rawCandidate.replace(/\s+(?:y|e|o|de|del|en|por|para|con|el|la|los|las|ayer|hoy|antier|anoche|me|pagu?e|gaste|compre)$/i, '').trim();
+    const candidateWords = stopTail.split(/\s+/).filter(Boolean);
+    const cleanedWords = [];
+    for (const w of candidateWords) {
+      if (NOT_ACCOUNT_WORDS.has(w) || ['de', 'del', 'en', 'por', 'para', 'con', 'y', 'o', 'e'].includes(w)) break;
+      cleanedWords.push(w);
+    }
+    if (cleanedWords.length === 0) continue;
+    const phrase = cleanedWords.join(' ');
+    const relIdx = em[0].lastIndexOf(phrase);
+    const start = relIdx >= 0 ? fullStart + relIdx : -1;
+    const end = start + phrase.length;
+    if (start < 0 || isOverlapping(start, end)) continue;
+    // Skip generic bank terms already meant for nonexistent "banco" or date/number tokens
+    if (/^\d+$/.test(phrase)) continue;
+    occupied.push([start, end]);
+    const origSlice = String(text).slice(start, end).trim();
+    unknownHits.push({
+      reason: 'missing',
+      name: capitalizeFirst(origSlice),
+      index: start,
+      end,
+      stripPhrase: String(text).slice(em.index, end).trim(),
+    });
+  }
+
+  // Detect strong payment preposition "pagando con X", "pagado con X", "usando X", "desde X"
+  const strongPrepRe = /(?:^|[\s,.;:!?])(?:pagando\s+con|pagado\s+con|usando|desde)\s+(?:mi\s+|la\s+|el\s+)?([a-z][a-z0-9]{1,24})(?=$|[\s,.;:!?])/gi;
+  let sm;
+  while ((sm = strongPrepRe.exec(normText)) !== null) {
+    const word = sm[1];
+    if (NOT_ACCOUNT_WORDS.has(word) || /^\d+$/.test(word)) continue;
+    const relIdx = sm[0].lastIndexOf(word);
+    const start = relIdx >= 0 ? sm.index + relIdx : -1;
+    const end = start + word.length;
+    if (start < 0 || isOverlapping(start, end)) continue;
+    occupied.push([start, end]);
+    const origWord = String(text).slice(start, end).trim();
+    unknownHits.push({
+      reason: 'missing',
+      name: capitalizeFirst(origWord),
+      index: start,
+      end,
+      stripPhrase: String(text).slice(sm.index, end).trim(),
+    });
+  }
+
+  hits.sort((a, b) => a.index - b.index);
+  unknownHits.sort((a, b) => a.index - b.index);
+
+  const visibleHits = hits.filter((h) => h.kind === 'visible');
+  const hiddenHits = hits.filter((h) => h.kind === 'hidden');
+
+  return { visibleHits, hiddenHits, unknownHits };
+}
+
+function stripAccountMentions(text, accounts = DEFAULT_ACCOUNTS, extraPhrasesToStrip = []) {
+  let out = String(text || '');
+  const phrases = new Set();
+
+  for (const acc of accounts) {
+    const n = normalizeText(acc?.name);
+    if (n) phrases.add(n);
+    const aliases = BUILTIN_ACCOUNT_ALIASES[acc?.id] || [];
+    for (const al of aliases) phrases.add(normalizeText(al));
+  }
+  for (const prov of KNOWN_FINANCIAL_PROVIDERS) {
+    for (const al of prov.aliases) phrases.add(normalizeText(al));
+  }
+  for (const extra of extraPhrasesToStrip) {
+    if (extra) phrases.add(normalizeText(extra));
+  }
+
+  const sorted = [...phrases].filter(Boolean).sort((a, b) => b.length - a.length);
+  if (sorted.length > 0) {
+    const acctWords = sorted.map((p) => p.split(' ').map(escapeRegExp).join('\\s+')).join('|');
+    const normStrip = (str) => {
+      const n = normalizeForSpanMatch(str);
+      const prepRe = new RegExp(
+        `(?:^|[\\s,.;:!?])((?:con|desde|por|usando|pagando\\s+con|pagado\\s+con|en\\s+la\\s+cuenta\\s+de|de\\s+la\\s+cuenta\\s+de|de\\s+mi|del|de|a\\s+mi|al|a|en)\\s+(?:mi\\s+|la\\s+|el\\s+)?(?:cuenta\\s+(?:de\\s+)?|billetera\\s+(?:de\\s+)?|tarjeta\\s+(?:de\\s+)?)?(?:${acctWords}))(?=$|[\\s,.;:!?])`,
+        'gi'
+      );
+      const spans = [];
+      let m;
+      while ((m = prepRe.exec(n)) !== null) {
+        const start = m.index + m[0].indexOf(m[1]);
+        spans.push([start, start + m[1].length]);
+      }
+      let result = str;
+      for (const [s, e] of spans.sort((a, b) => b[0] - a[0])) {
+        result = result.slice(0, s) + ' ' + result.slice(e);
+      }
+      const bareN = normalizeForSpanMatch(result);
+      const bareRe = new RegExp(`(?:^|[\\s,.;:!?])(${acctWords})(?=$|[\\s,.;:!?])`, 'gi');
+      const bareSpans = [];
+      while ((m = bareRe.exec(bareN)) !== null) {
+        const start = m.index + m[0].indexOf(m[1]);
+        bareSpans.push([start, start + m[1].length]);
+      }
+      for (const [s, e] of bareSpans.sort((a, b) => b[0] - a[0])) {
+        result = result.slice(0, s) + ' ' + result.slice(e);
+      }
+      return result;
+    };
+    out = normStrip(out);
+  }
+
+  // Strip lingering "cuenta de X" / "billetera X" labels already reported as unknown
+  out = out.replace(/(?:^|[\s,.;:!?])(?:con|desde|por|usando|en)\s+(?:mi\s+|la\s+|el\s+)?(?:cuenta|billetera)(?=$|[\s,.;:!?])/gi, ' ');
   return out.replace(/\s+/g, ' ').trim();
 }
 
-function detectCategory(text, type, learnedRules, availableCategoryIds) {
+function detectCategory(text, type, learnedRules, categories = DEFAULT_CATEGORIES) {
   if (type === 'transfer') {
     return { categoryId: TRANSFER_CATEGORY_ID, learned: false, matchedKeyword: null };
   }
 
-  // 1. Learned rules always take top priority!
+  const visibleOfType = categories.filter((c) => !c.hidden && (!c.type || c.type === type));
+  const visibleIds = new Set(visibleOfType.map((c) => c.id));
+
+  // 1. Learned rules always take top priority (if target category is visible)
   const learned = matchLearnedRule(text, type, learnedRules);
-  if (learned && (!availableCategoryIds || availableCategoryIds.has(learned.categoryId))) {
+  if (learned && visibleIds.has(learned.categoryId)) {
     return { categoryId: learned.categoryId, learned: true, matchedKeyword: learned.keyword };
   }
 
-  // 2. Built-in Colombian keyword dictionaries
   const norm = ` ${normalizeText(text)} `;
+
+  // 2. Direct match against custom or renamed visible category names
+  let bestCustom = null;
+  for (const cat of visibleOfType) {
+    if (cat.id === 'otros_gastos' || cat.id === 'otros_ingresos') continue;
+    const kw = normalizeText(cat.name);
+    if (kw && kw.length >= 3 && norm.includes(` ${kw} `)) {
+      if (!bestCustom || kw.length > bestCustom.len) {
+        bestCustom = { categoryId: cat.id, len: kw.length, word: cat.name };
+      }
+    }
+  }
+  if (bestCustom) {
+    return { categoryId: bestCustom.categoryId, learned: false, matchedKeyword: bestCustom.word };
+  }
+
+  // 3. Built-in Colombian keyword dictionaries (only matching visible categories)
   const dict = type === 'income' ? INCOME_KEYWORDS : EXPENSE_KEYWORDS;
   let best = null;
 
   for (const group of dict) {
-    if (availableCategoryIds && !availableCategoryIds.has(group.categoryId)) continue;
+    if (!visibleIds.has(group.categoryId)) continue;
     for (const word of group.words) {
       const kw = normalizeText(word);
       if (norm.includes(` ${kw} `)) {
@@ -588,17 +877,20 @@ function detectCategory(text, type, learnedRules, availableCategoryIds) {
     return { categoryId: best.categoryId, learned: false, matchedKeyword: best.word };
   }
 
-  // 3. Fallback
+  // 4. Fallback to "Otros" if visible, otherwise first visible category of this type
+  const defaultFallback = type === 'income' ? 'otros_ingresos' : 'otros_gastos';
   return {
-    categoryId: type === 'income' ? 'otros_ingresos' : 'otros_gastos',
+    categoryId: visibleIds.has(defaultFallback)
+      ? defaultFallback
+      : (visibleOfType[0]?.id || defaultFallback),
     learned: false,
     matchedKeyword: null,
   };
 }
 
-function cleanNoteText(text, type) {
+function cleanNoteText(text, type, accounts = DEFAULT_ACCOUNTS, extraPhrasesToStrip = []) {
   let out = String(text || '');
-  out = stripAccountMentions(out);
+  out = stripAccountMentions(out, accounts, extraPhrasesToStrip);
 
   // Strip leading/trailing filler verbs and pronouns (safe with Spanish accents like é/í/ó)
   out = out.replace(
@@ -634,6 +926,7 @@ export function parseUtterance(
     defaultAccountId = 'efectivo',
     learnedRules = [],
     categories = DEFAULT_CATEGORIES,
+    accounts = DEFAULT_ACCOUNTS,
   } = {}
 ) {
   const input = String(rawText || '').trim();
@@ -641,15 +934,21 @@ export function parseUtterance(
     return { items: [], warnings: ['Escribe o dicta al menos un movimiento.'] };
   }
 
-  const availableCategoryIds = new Set(categories.map((c) => c.id));
+  const allAccounts = Array.isArray(accounts) && accounts.length > 0 ? accounts : DEFAULT_ACCOUNTS;
+  const visibleAccounts = allAccounts.filter((a) => !a.hidden);
+  const safeDefaultAccount = visibleAccounts.find((a) => a.id === defaultAccountId)
+    || visibleAccounts[0]
+    || allAccounts[0];
+  const safeDefaultAccountId = safeDefaultAccount?.id || 'efectivo';
+  const accountsById = new Map(allAccounts.map((a) => [a.id, a]));
   const today = getTodayColombia(now);
 
   // Detect global "todo con <cuenta>" hint
   let globalAccountId = null;
-  const todoAcctMatch = /\btodo\s+(?:con|por|en|desde)\s+(?:mi\s+|la\s+|el\s+)?(nequi|neki|efectivo|cash|banco|bancolombia|davivienda|bbva|bogota|nubank|nu|lulo|tarjeta)\b/i.exec(input);
+  const todoAcctMatch = /\btodo\s+(?:con|por|en|desde)\s+(?:mi\s+|la\s+|el\s+)?([a-záéíóúñ0-9]+(?:\s+[a-záéíóúñ0-9]+)?)/i.exec(input);
   if (todoAcctMatch) {
-    const detected = detectAllAccounts(todoAcctMatch[1]);
-    if (detected.length > 0) globalAccountId = detected[0].id;
+    const detected = detectAccountMentions(todoAcctMatch[1], allAccounts);
+    if (detected.visibleHits.length > 0) globalAccountId = detected.visibleHits[0].id;
   }
 
   const rawClauses = splitMultiExpenseClauses(input);
@@ -678,12 +977,13 @@ export function parseUtterance(
 
     // Determine transaction type
     const isTransferVerb = TRANSFER_VERBS_RE.test(normClause);
-    const accountHits = detectAllAccounts(withoutDate);
+    const { visibleHits, hiddenHits, unknownHits } = detectAccountMentions(withoutDate, allAccounts);
+    const allKnownMentions = [...visibleHits, ...hiddenHits].sort((a, b) => a.index - b.index);
     const isIncomingTransferVerb = /\bme\s+(?:consignaron|transfirieron)\b/i.test(normClause);
-    const isCashOut = /\b(?:saque|retire)\b/i.test(normClause) && accountHits.some((a) => a.id !== 'efectivo');
-    const isCashIn = /\bmeti\b/i.test(normClause) && accountHits.some((a) => a.id !== 'efectivo');
+    const isCashOut = /\b(?:saque|retire)\b/i.test(normClause) && visibleHits.some((a) => a.id !== 'efectivo');
+    const isCashIn = /\bmeti\b/i.test(normClause) && visibleHits.some((a) => a.id !== 'efectivo');
     const isExplicitTransfer = !isIncomingTransferVerb && (
-      (isTransferVerb && accountHits.length >= 2)
+      (isTransferVerb && (visibleHits.length + hiddenHits.length + unknownHits.length) >= 2)
       || isCashOut
       || isCashIn
       || /\btransferencia\b/i.test(normClause)
@@ -705,8 +1005,7 @@ export function parseUtterance(
     } else if (inheritedType) {
       type = inheritedType;
     } else {
-      // Check if pure income keyword like "2 millones salario"
-      const probeCat = detectCategory(withoutDate, 'income', learnedRules, availableCategoryIds);
+      const probeCat = detectCategory(withoutDate, 'income', learnedRules, categories);
       const hasStrongIncomeWord = probeCat.categoryId !== 'otros_ingresos' && !probeCat.learned;
       type = hasStrongIncomeWord ? 'income' : 'expense';
     }
@@ -715,52 +1014,72 @@ export function parseUtterance(
     const money = parseMoneyAmount(withoutDate);
 
     // Resolve accounts
-    let accountId = globalAccountId || inheritedAccountId || defaultAccountId;
+    let accountId = globalAccountId || inheritedAccountId || safeDefaultAccountId;
     let toAccountId = null;
+    let unknownAccountName = null;
+    let unknownAccountReason = null;
+    let unknownAccountId = null;
+    let accountWarning = null;
+    const extraPhrasesToStrip = [];
 
     if (type === 'transfer') {
-      if (accountHits.length >= 2) {
-        accountId = accountHits[0].id;
-        toAccountId = accountHits[1].id;
-        if (accountId === toAccountId) {
-          toAccountId = accountId === 'banco' ? 'nequi' : 'banco';
-        }
-      } else if (isCashOut && accountHits.length === 1) {
-        accountId = accountHits[0].id;
-        toAccountId = 'efectivo';
-      } else if (isCashIn && accountHits.length === 1) {
-        accountId = 'efectivo';
-        toAccountId = accountHits[0].id;
-      } else if (accountHits.length === 1) {
-        // Default transfer destination when only one mentioned
-        toAccountId = accountHits[0].id;
-        accountId = toAccountId === 'banco' ? 'efectivo' : 'banco';
+      const fallbackSrc = visibleAccounts[0]?.id || safeDefaultAccountId;
+      const fallbackDst = visibleAccounts.find((a) => a.id !== fallbackSrc)?.id || fallbackSrc;
+      if (visibleHits.length >= 2) {
+        accountId = visibleHits[0].id;
+        toAccountId = visibleHits[1].id;
+        if (accountId === toAccountId) toAccountId = fallbackDst;
+      } else if (isCashOut && visibleHits.length === 1) {
+        accountId = visibleHits[0].id;
+        toAccountId = visibleAccounts.some((a) => a.id === 'efectivo') ? 'efectivo' : fallbackDst;
+      } else if (isCashIn && visibleHits.length === 1) {
+        accountId = visibleAccounts.some((a) => a.id === 'efectivo') ? 'efectivo' : fallbackSrc;
+        toAccountId = visibleHits[0].id;
+      } else if (visibleHits.length === 1) {
+        toAccountId = visibleHits[0].id;
+        accountId = visibleAccounts.find((a) => a.id !== toAccountId)?.id || fallbackSrc;
       } else {
-        accountId = 'banco';
-        toAccountId = 'nequi';
+        accountId = fallbackSrc;
+        toAccountId = fallbackDst;
       }
-    } else if (accountHits.length >= 1) {
-      accountId = accountHits[0].id;
-      // Propagate leading account if the first clause explicitly names an account BEFORE describing multiple items
+    } else if (visibleHits.length >= 1) {
+      accountId = visibleHits[0].id;
       if (i === 0 && rawClauses.length > 1 && !globalAccountId) {
-        // Check if account appears near the beginning (e.g. "con Nequi pagué ...")
-        if (accountHits[0].index < Math.max(20, withoutDate.length * 0.45)) {
+        if (visibleHits[0].index < Math.max(20, withoutDate.length * 0.45)) {
           inheritedAccountId = accountId;
         }
       }
     }
 
+    // Report hidden or missing account mentions clearly in the preview
+    if (unknownHits.length > 0 && !(type !== 'transfer' && visibleHits.length > 0 && allKnownMentions[0]?.index < unknownHits[0].index)) {
+      const uh = unknownHits[0];
+      unknownAccountName = uh.name;
+      unknownAccountReason = 'missing';
+      extraPhrasesToStrip.push(uh.stripPhrase);
+      const fallbackName = accountsById.get(accountId)?.name || safeDefaultAccount?.name || 'Efectivo';
+      accountWarning = `No existe la cuenta "${uh.name}". Se seleccionó ${fallbackName}; cámbiala o créala.`;
+    } else if (hiddenHits.length > 0 && (type === 'transfer' || visibleHits.length === 0)) {
+      const hh = hiddenHits[0];
+      unknownAccountName = hh.name;
+      unknownAccountReason = 'hidden';
+      unknownAccountId = hh.id;
+      extraPhrasesToStrip.push(hh.text);
+      const fallbackName = accountsById.get(accountId)?.name || safeDefaultAccount?.name || 'Efectivo';
+      accountWarning = `La cuenta "${hh.name}" está oculta. Se seleccionó ${fallbackName}.`;
+    }
+
     // Resolve category & note
     const textWithoutAmount = money.cleanedText;
-    const catInfo = detectCategory(textWithoutAmount, type, learnedRules, availableCategoryIds);
-    const note = cleanNoteText(textWithoutAmount, type);
+    const catInfo = detectCategory(textWithoutAmount, type, learnedRules, categories);
+    const note = cleanNoteText(textWithoutAmount, type, allAccounts, extraPhrasesToStrip);
 
     // Skip empty orphan clauses with no amount and no meaningful words
     if (money.amount === null && rawClauses.length > 1 && note === 'Gasto rápido') {
       continue;
     }
 
-    const confidence = money.amount !== null
+    const confidence = money.amount !== null && !accountWarning
       ? (catInfo.learned || catInfo.matchedKeyword || type === 'transfer' ? 'high' : 'medium')
       : 'low';
 
@@ -778,13 +1097,22 @@ export function parseUtterance(
       learnedMatch: catInfo.learned,
       matchedKeyword: catInfo.matchedKeyword,
       confidence,
+      unknownAccountName,
+      unknownAccountReason,
+      unknownAccountId,
+      accountWarning,
     });
   }
 
   if (items.length === 0) {
     warnings.push('No se pudo identificar ningún movimiento. Intenta incluir el monto y el concepto.');
-  } else if (items.some((item) => !item.amount)) {
-    warnings.push('Revisa los montos faltantes antes de guardar.');
+  } else {
+    if (items.some((item) => !item.amount)) {
+      warnings.push('Revisa los montos faltantes antes de guardar.');
+    }
+    if (items.some((item) => Boolean(item.accountWarning))) {
+      warnings.push('Una o más cuentas mencionadas no existen o están ocultas. Revísalas antes de guardar.');
+    }
   }
 
   return { items, warnings };

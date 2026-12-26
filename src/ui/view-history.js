@@ -63,14 +63,22 @@ export function renderHistory(container, state) {
   const net = sumIncome - sumExpense;
   const grouped = groupByDate(filtered);
 
-  const categoryOptions = state.categories.map((c) => `
+  const orderedCategories = [
+    ...state.categories.filter((c) => !c.hidden),
+    ...state.categories.filter((c) => c.hidden),
+  ];
+  const categoryOptions = orderedCategories.map((c) => `
     <option value="${escapeHtml(c.id)}" ${filters.categoryId === c.id ? 'selected' : ''}>
-      ${escapeHtml(c.name)} (${c.type === 'income' ? 'Ingreso' : 'Gasto'})
+      ${escapeHtml(c.name)} (${c.type === 'income' ? 'Ingreso' : 'Gasto'}${c.hidden ? ' · oculta' : ''})
     </option>
   `).join('');
 
-  const accountOptions = state.accounts.map((a) => `
-    <option value="${escapeHtml(a.id)}" ${filters.accountId === a.id ? 'selected' : ''}>${escapeHtml(a.name)}</option>
+  const orderedAccounts = [
+    ...state.accounts.filter((a) => !a.hidden),
+    ...state.accounts.filter((a) => a.hidden),
+  ];
+  const accountOptions = orderedAccounts.map((a) => `
+    <option value="${escapeHtml(a.id)}" ${filters.accountId === a.id ? 'selected' : ''}>${escapeHtml(a.name)}${a.hidden ? ' (oculta)' : ''}</option>
   `).join('');
 
   const groupsMarkup = grouped.map(([date, list]) => {

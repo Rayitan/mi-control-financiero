@@ -5,6 +5,7 @@ import {
   TRANSFER_CATEGORY_ID,
 } from './constants.js';
 import { isValidISODate } from './colombia-time.js';
+import { normalizeText } from './learning.js';
 
 export function validateTransaction(tx, { accounts = [], categories = [] } = {}) {
   const errors = [];
@@ -197,4 +198,48 @@ export function validateBackupPayload(payload) {
       categoriesCount: categories.length,
     },
   };
+}
+
+export function validateAccount(account, existingAccounts = [], { editingId = null } = {}) {
+  const errors = [];
+  const name = String(account?.name || '').trim();
+  if (!name || name.length > 32) {
+    errors.push('Ingresa un nombre válido (entre 1 y 32 caracteres).');
+  } else {
+    const norm = normalizeText(name);
+    if (!norm) {
+      errors.push('El nombre debe incluir letras o números.');
+    } else if (existingAccounts.some((a) => a.id !== editingId && normalizeText(a.name) === norm)) {
+      errors.push(`Ya existe una cuenta llamada "${name}".`);
+    }
+  }
+  const initialBalance = Number(account?.initialBalance ?? 0);
+  if (!Number.isFinite(initialBalance) || !Number.isInteger(initialBalance)) {
+    errors.push('El saldo inicial debe ser un número entero en COP.');
+  }
+  return { valid: errors.length === 0, errors };
+}
+
+export function validateCategory(category, existingCategories = [], { editingId = null } = {}) {
+  const errors = [];
+  const name = String(category?.name || '').trim();
+  const type = category?.type;
+  if (type !== 'expense' && type !== 'income') {
+    errors.push('Selecciona tipo gasto o ingreso.');
+  }
+  if (!name || name.length > 32) {
+    errors.push('Ingresa un nombre válido (entre 1 y 32 caracteres).');
+  } else if (type === 'expense' || type === 'income') {
+    const norm = normalizeText(name);
+    if (!norm) {
+      errors.push('El nombre debe incluir letras o números.');
+    } else if (
+      existingCategories.some(
+        (c) => c.id !== editingId && c.type === type && normalizeText(c.name) === norm
+      )
+    ) {
+      errors.push(`Ya existe una categoría llamada "${name}" en ${type === 'income' ? 'ingresos' : 'gastos'}.`);
+    }
+  }
+  return { valid: errors.length === 0, errors };
 }

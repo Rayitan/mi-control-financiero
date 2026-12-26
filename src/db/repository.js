@@ -6,6 +6,7 @@ import {
   SCHEMA_VERSION,
 } from '../core/constants.js';
 import { getColombiaISO } from '../core/colombia-time.js';
+import { normalizeText } from '../core/learning.js';
 import {
   STORES,
   deleteByKey,
@@ -22,28 +23,67 @@ function sortByOrder(list) {
 
 export async function initRepository() {
   const nowISO = getColombiaISO();
+  let freshAccountsSeed = false;
 
   let accounts = await getAll(STORES.ACCOUNTS);
   if (accounts.length === 0) {
-    accounts = DEFAULT_ACCOUNTS.map((a) => ({ ...a }));
+    accounts = DEFAULT_ACCOUNTS.map((a) => ({ ...a, hidden: Boolean(a.hidden) }));
     await putMany(STORES.ACCOUNTS, accounts);
+    freshAccountsSeed = true;
+  } else {
+    accounts = accounts.map((a) => ({ ...a, hidden: Boolean(a.hidden) }));
   }
 
   let categories = await getAll(STORES.CATEGORIES);
   if (categories.length === 0) {
-    categories = DEFAULT_CATEGORIES.map((c) => ({ ...c }));
+    categories = DEFAULT_CATEGORIES.map((c) => ({ ...c, hidden: Boolean(c.hidden) }));
     await putMany(STORES.CATEGORIES, categories);
+  } else {
+    categories = categories.map((c) => ({ ...c, hidden: Boolean(c.hidden) }));
   }
 
   let settings = await getByKey(STORES.SETTINGS, DEFAULT_SETTINGS.id);
+  let settingsDirty = false;
   if (!settings) {
-    settings = { ...DEFAULT_SETTINGS, firstUsedAt: nowISO };
-    await putOne(STORES.SETTINGS, settings);
-  } else if (!settings.firstUsedAt) {
-    settings = { ...DEFAULT_SETTINGS, ...settings, firstUsedAt: nowISO };
-    await putOne(STORES.SETTINGS, settings);
+    settings = { ...DEFAULT_SETTINGS, firstUsedAt: nowISO, daviplataMigrated: true };
+    settingsDirty = true;
   } else {
     settings = { ...DEFAULT_SETTINGS, ...settings };
+    if (!settings.firstUsedAt) {
+      settings.firstUsedAt = nowISO;
+      settingsDirty = true;
+    }
+    if (freshAccountsSeed && !settings.daviplataMigrated) {
+      settings.daviplataMigrated = true;
+      settingsDirty = true;
+    }
+  }
+
+  // One-time migration for existing v1 users: add Daviplata without overwriting existing accounts
+  if (!settings.daviplataMigrated) {
+    const hasDaviplata = accounts.some(
+      (a) => a.id === 'daviplata' || normalizeText(a.name) === 'daviplata'
+    );
+    if (!hasDaviplata) {
+      const daviplataTemplate = DEFAULT_ACCOUNTS.find((a) => a.id === 'daviplata');
+      if (daviplataTemplate) {
+        const nextOrder = Math.max(0, ...accounts.map((a) => Number(a.order) || 0)) + 1;
+        const banco = accounts.find((a) => a.id === 'banco');
+        const newAcc = {
+          ...daviplataTemplate,
+          order: banco ? Math.max(1, (Number(banco.order) || 4) - 0.5) : nextOrder,
+          hidden: false,
+        };
+        await putOne(STORES.ACCOUNTS, newAcc);
+        accounts = [...accounts, newAcc];
+      }
+    }
+    settings.daviplataMigrated = true;
+    settingsDirty = true;
+  }
+
+  if (settingsDirty) {
+    await putOne(STORES.SETTINGS, settings);
   }
 
   const [transactions, budgets, goals, recurring, learnedRules] = await Promise.all([
@@ -71,6 +111,7 @@ export const saveTransactionsBatchRecords = (txs) => putMany(STORES.TRANSACTIONS
 export const deleteTransactionRecord = (id) => deleteByKey(STORES.TRANSACTIONS, id);
 
 export const saveAccountRecord = (acc) => putOne(STORES.ACCOUNTS, acc);
+export const saveCategoryRecord = (cat) => putOne(STORES.CATEGORIES, cat);
 
 export const saveBudgetRecord = (budget) => putOne(STORES.BUDGETS, budget);
 export const deleteBudgetRecord = (categoryId) => deleteByKey(STORES.BUDGETS, categoryId);
@@ -193,6 +234,7 @@ export async function clearAllUserData() {
     firstUsedAt: nowISO,
     lastBackupAt: null,
     backupReminderSnoozedUntil: null,
+    daviplataMigrated: true,
   };
   await replaceStoresAtomic({
     [STORES.ACCOUNTS]: DEFAULT_ACCOUNTS.map((a) => ({ ...a })),

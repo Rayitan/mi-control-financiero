@@ -32,7 +32,9 @@ const WEEKDAY_NAMES = [
 ];
 
 function openBudgetSheet(state, existing = null) {
-  const expenseCats = state.categories.filter((c) => c.type === 'expense');
+  const expenseCats = state.categories.filter(
+    (c) => c.type === 'expense' && (!c.hidden || c.id === existing?.categoryId)
+  );
   const existingCatIds = new Set(state.budgets.map((b) => b.categoryId));
   const defaultCat = existing?.categoryId
     || expenseCats.find((c) => !existingCatIds.has(c.id))?.id
@@ -172,7 +174,7 @@ function openContributeGoalSheet(goal, state) {
         <div class="field" id="cf-account-wrap" hidden>
           <label class="field-label" for="cf-account">Cuenta</label>
           <select id="cf-account">
-            ${state.accounts.map((a) => `<option value="${escapeHtml(a.id)}">${escapeHtml(a.name)}</option>`).join('')}
+            ${state.accounts.filter((a) => !a.hidden).map((a) => `<option value="${escapeHtml(a.id)}">${escapeHtml(a.name)}</option>`).join('')}
           </select>
         </div>
         <p class="field-error" id="cf-error" hidden></p>
@@ -212,7 +214,12 @@ function openContributeGoalSheet(goal, state) {
 }
 
 function openRecurringSheet(state, existing = null) {
-  const expenseCats = state.categories.filter((c) => c.type === 'expense');
+  const expenseCats = state.categories.filter(
+    (c) => c.type === 'expense' && (!c.hidden || c.id === existing?.categoryId)
+  );
+  const visibleAccounts = state.accounts.filter(
+    (a) => !a.hidden || a.id === existing?.accountId
+  );
   let freq = existing?.frequency || 'mensual';
 
   const sheet = openSheet({
@@ -290,7 +297,7 @@ function openRecurringSheet(state, existing = null) {
           <div class="field">
             <label class="field-label" for="rf-account">Cuenta</label>
             <select id="rf-account">
-              ${state.accounts.map((a) => `<option value="${escapeHtml(a.id)}" ${(existing?.accountId || state.settings.defaultAccountId) === a.id ? 'selected' : ''}>${escapeHtml(a.name)}</option>`).join('')}
+              ${visibleAccounts.map((a) => `<option value="${escapeHtml(a.id)}" ${(existing?.accountId || state.settings.defaultAccountId) === a.id ? 'selected' : ''}>${escapeHtml(a.name)}${a.hidden ? ' (oculta)' : ''}</option>`).join('')}
             </select>
           </div>
         </div>

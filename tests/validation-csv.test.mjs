@@ -10,12 +10,18 @@ import { formatCOP, formatCompactCOP, formatSignedCOP, parseCOPInput, parseSigne
 import { exportTransactionsToCSV, parseTransactionsFromCSV } from '../src/core/csv.js';
 import {
   findPotentialDuplicate,
+  validateAccount,
   validateBackupPayload,
   validateBudget,
+  validateCategory,
   validateGoal,
   validateRecurring,
   validateTransaction,
 } from '../src/core/validation.js';
+import {
+  checkAndRequestStoragePersistence,
+  formatStorageStatus,
+} from '../src/services/storage-persistence.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..');
@@ -196,5 +202,77 @@ describe('Static offline & GitHub Pages integrity', () => {
         assert.ok(!/(?:href|src)="\/(?!\/)/.test(content), `Found root-absolute path in ${rel}`);
       }
     }
+  });
+
+  it('verifies sw.js uses versioned >= v2 cache, SKIP_WAITING, network-first, and never touches IndexedDB', () => {
+    const swText = fs.readFileSync(path.join(REPO_ROOT, 'sw.js'), 'utf8');
+    const verMatch = /CACHE_VERSION\s*=\s*'v(\d+)'/.exec(swText);
+    assert.ok(verMatch && Number(verMatch[1]) >= 2, 'CACHE_VERSION must be >= v2');
+    assert.match(swText, /SKIP_WAITING/);
+    assert.match(swText, /cache:\s*'no-cache'/);
+    const withoutPrecachePath = swText.replace(/\.\/src\/db\/indexeddb\.js/g, '');
+    assert.ok(!/indexedDB/i.test(withoutPrecachePath), 'sw.js must never touch or delete IndexedDB');
+    assert.ok(swText.includes('./src/services/storage-persistence.js'));
+  });
+});
+
+describe('account and category validation', () => {
+  it('validates account names, uniqueness, and initial balances', () => {
+    assert.equal(validateAccount({ name: 'Bancolombia', initialBalance: 0 }, DEFAULT_ACCOUNTS).valid, true);
+    assert.equal(validateAccount({ name: '   ', initialBalance: 0 }, DEFAULT_ACCOUNTS).valid, false);
+    assert.equal(validateAccount({ name: 'nequí', initialBalance: 0 }, DEFAULT_ACCOUNTS).valid, false); // accent-normalized duplicate
+    assert.equal(validateAccount({ name: 'Nequi', initialBalance: 1000 }, DEFAULT_ACCOUNTS, { editingId: 'nequi' }).valid, true);
+    assert.equal(validateAccount({ name: 'Nu', initialBalance: 12.5 }, DEFAULT_ACCOUNTS).valid, false);
+  });
+
+  it('validates category uniqueness per type while allowing same name across expense and income', () => {
+    assert.equal(validateCategory({ name: 'Mascotas', type: 'expense' }, DEFAULT_CATEGORIES).valid, true);
+    assert.equal(validateCategory({ name: 'alimentacion', type: 'expense' }, DEFAULT_CATEGORIES).valid, false);
+    assert.equal(validateCategory({ name: 'Negocio', type: 'expense' }, DEFAULT_CATEGORIES).valid, true);
+    assert.equal(validateCategory({ name: 'Salario', type: 'income' }, DEFAULT_CATEGORIES, { editingId: 'salario' }).valid, true);
+  });
+});
+
+describe('storage persistence service', () => {
+  it('handles persisted, newly granted, denied, unsupported, and error states', async () => {
+    const already = await checkAndRequestStoragePersistence({
+      storage: {
+        persisted: async () => true,
+        persist: async () => { throw new Error('should not be called'); },
+        estimate: async () => ({ usage: 2048, quota: 100000 }),
+      },
+    });
+    assert.equal(already.status, 'persisted');
+    assert.equal(already.persisted, true);
+    assert.equal(formatStorageStatus(already).badgeText, 'Protegido');
+
+    const granted = await checkAndRequestStoragePersistence({
+      storage: {
+        persisted: async () => false,
+        persist: async () => true,
+      },
+    });
+    assert.equal(granted.status, 'persisted');
+
+    const denied = await checkAndRequestStoragePersistence({
+      storage: {
+        persisted: async () => false,
+        persist: async () => false,
+      },
+    });
+    assert.equal(denied.status, 'not_persisted');
+    assert.equal(formatStorageStatus(denied).badgeText, 'Estándar');
+
+    const unsupported = await checkAndRequestStoragePersistence({});
+    assert.equal(unsupported.status, 'unsupported');
+    assert.equal(formatStorageStatus(unsupported).badgeText, 'No soportado');
+
+    const errored = await checkAndRequestStoragePersistence({
+      storage: {
+        persisted: async () => { throw new Error('blocked'); },
+        persist: async () => { throw new Error('blocked'); },
+      },
+    });
+    assert.equal(errored.status, 'not_persisted');
   });
 });
