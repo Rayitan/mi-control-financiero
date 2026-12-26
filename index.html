@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="es-CO" data-theme="system">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>Mis Finanzas — Control personal en COP</title>
+  <meta name="description" content="App web de finanzas personales para iPhone, privada, sin servidor y sin internet, en pesos colombianos." />
+
+  <!-- PWA & iOS Home Screen -->
+  <link rel="manifest" href="./manifest.webmanifest" />
+  <meta id="meta-theme-color" name="theme-color" content="#0D7C5F" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <meta name="apple-mobile-web-app-title" content="Mis Finanzas" />
+  <link rel="apple-touch-icon" sizes="180x180" href="./assets/icons/apple-touch-icon.png" />
+  <link rel="icon" type="image/svg+xml" href="./assets/icons/icon.svg" />
+  <link rel="icon" type="image/png" sizes="192x192" href="./assets/icons/icon-192.png" />
+
+  <!-- Styles (zero CDN) -->
+  <link rel="stylesheet" href="./styles/tokens.css" />
+  <link rel="stylesheet" href="./styles/base.css" />
+  <link rel="stylesheet" href="./styles/layout.css" />
+  <link rel="stylesheet" href="./styles/components.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="app-header">
+      <div class="app-header-inner">
+        <div class="app-title-group">
+          <h1 class="app-title" id="header-title">Mis Finanzas</h1>
+          <span class="app-badge-offline" id="header-offline-badge" hidden>Sin internet</span>
+        </div>
+        <div class="header-actions">
+          <button
+            type="button"
+            class="icon-btn"
+            id="btn-privacy-toggle"
+            aria-label="Ocultar montos"
+            aria-pressed="false"
+            title="Ocultar o mostrar montos"
+          ></button>
+        </div>
+      </div>
+    </header>
+
+    <main class="app-main" id="app-main" tabindex="-1">
+      <div class="card">
+        <div class="empty-state">
+          <p class="empty-title">Cargando tus datos locales...</p>
+          <p class="empty-desc">Todo se guarda únicamente en este dispositivo.</p>
+        </div>
+      </div>
+    </main>
+
+    <nav class="bottom-nav" aria-label="Navegación principal">
+      <div class="bottom-nav-inner">
+        <button type="button" class="nav-item is-active" id="nav-inicio" data-nav-tab="inicio" aria-current="page">
+          <span id="icon-nav-inicio" aria-hidden="true"></span>
+          <span>Inicio</span>
+        </button>
+
+        <button type="button" class="nav-item" id="nav-historial" data-nav-tab="historial">
+          <span id="icon-nav-historial" aria-hidden="true"></span>
+          <span>Historial</span>
+        </button>
+
+        <div class="nav-item-add-wrap">
+          <button type="button" class="nav-add-btn" id="nav-add" aria-label="Agregar movimiento">
+            <span id="icon-nav-add" aria-hidden="true"></span>
+          </button>
+          <span class="nav-add-label">Agregar</span>
+        </div>
+
+        <button type="button" class="nav-item" id="nav-presupuesto" data-nav-tab="presupuesto">
+          <span id="icon-nav-presupuesto" aria-hidden="true"></span>
+          <span>Presupuesto</span>
+        </button>
+
+        <button type="button" class="nav-item" id="nav-ajustes" data-nav-tab="ajustes">
+          <span id="icon-nav-ajustes" aria-hidden="true"></span>
+          <span>Ajustes</span>
+        </button>
+      </div>
+    </nav>
+  </div>
+
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <noscript>
+    <p style="padding:24px;text-align:center;font-family:-apple-system,sans-serif;">
+      Mis Finanzas necesita JavaScript activado para guardar tus datos localmente en este dispositivo.
+    </p>
+  </noscript>
+
+  <script type="module" src="./src/app.js"></script>
+</body>
+</html>

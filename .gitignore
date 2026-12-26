@@ -1,0 +1,28 @@
+# macOS / OS
+.DS_Store
+Thumbs.db
+
+# Dependencies & logs
+node_modules/
+*.log
+npm-debug.log*
+
+# Test / browser artifacts
+.playwright/
+test-results/
+playwright-report/
+screenshots/
+tmp/
+scratch/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+
+# Personal backups (never commit user financial data!)
+*.json.bak
+respaldo-*.json
+mis-finanzas-respaldo-*.json
+mis-finanzas-movimientos-*.csv

@@ -1,0 +1,630 @@
+import { QUICK_AMOUNTS, TRANSFER_CATEGORY_ID } from '../core/constants.js';
+import { getTodayColombia } from '../core/colombia-time.js';
+import { formatCOP, formatInputDigitsCOP, parseCOPInput } from '../core/currency.js';
+import { parseUtterance } from '../core/voice-parser.js';
+import { createSpeechController, isSpeechSupported } from '../services/speech.js';
+import {
+  createSubmissionToken,
+  getState,
+  saveTransaction,
+  saveTransactionsBatch,
+} from '../services/state.js';
+import { escapeHtml, icon } from './icons.js';
+import { confirmDialog, openSheet } from './sheet.js';
+import { showToast } from './toast.js';
+
+function getCategoriesForType(categories, type) {
+  return categories.filter((c) => c.type === type);
+}
+
+/**
+ * Open the Quick Add / Edit / Duplicate / Voice Smart-Text sheet.
+ */
+export function openQuickAddSheet({
+  mode = 'manual', // 'manual' | 'voice'
+  editingTx = null,
+  duplicateFromTx = null,
+} = {}) {
+  const st = getState();
+  const isEditing = Boolean(editingTx);
+  const baseTx = editingTx || duplicateFromTx || null;
+  const submissionToken = createSubmissionToken();
+
+  let activeMode = isEditing ? 'manual' : mode;
+  let txType = baseTx?.type || 'expense';
+  let selectedAccountId = baseTx?.accountId || st.settings.lastUsedAccountId || st.settings.defaultAccountId || 'efectivo';
+  let selectedToAccountId = baseTx?.toAccountId || (selectedAccountId === 'banco' ? 'nequi' : 'banco');
+  let selectedCategoryId = baseTx?.categoryId
+    || (txType === 'income' ? st.settings.lastUsedIncomeCategoryId : st.settings.lastUsedExpenseCategoryId)
+    || (txType === 'income' ? 'salario' : 'alimentacion');
+  let amountValue = baseTx?.amount ? String(Math.round(baseTx.amount)) : '';
+  let txDate = editingTx?.date || getTodayColombia();
+  let noteValue = baseTx?.note || '';
+  let isSaving = false;
+
+  // Voice mode state
+  let voiceText = '';
+  let voiceStatus = isSpeechSupported()
+    ? 'Toca el micrófono para dictar o escribe abajo.'
+    : 'El micrófono del navegador no está disponible aquí. Toca el campo de texto y usa el dictado del teclado del iPhone.';
+  let voiceFallbackBanner = !isSpeechSupported();
+  let parsedDrafts = [];
+  let speechCtrl = null;
+
+  const title = isEditing
+    ? 'Editar movimiento'
+    : duplicateFromTx
+      ? 'Duplicar movimiento'
+      : 'Agregar movimiento';
+
+  const sheet = openSheet({
+    id: 'quick-add-sheet',
+    title,
+    subtitle: isEditing ? 'Actualiza los datos y guarda los cambios' : 'Máximo 3 toques o dicta varios gastos a la vez',
+    onClose: () => {
+      speechCtrl?.stop();
+    },
+  });
+
+  function render() {
+    const currentState = getState();
+    const accounts = currentState.accounts;
+    const allCategories = currentState.categories;
+    const filteredCategories = getCategoriesForType(allCategories, txType === 'transfer' ? 'expense' : txType);
+
+    if (txType !== 'transfer' && !filteredCategories.some((c) => c.id === selectedCategoryId)) {
+      selectedCategoryId = filteredCategories[0]?.id || (txType === 'income' ? 'otros_ingresos' : 'otros_gastos');
+    }
+
+    const modeSwitchMarkup = isEditing ? '' : `
+      <div class="segmented cols-2 mb-3">
+        <button type="button" class="seg-btn ${activeMode === 'manual' ? 'is-active' : ''}" id="qa-mode-manual">
+          ${icon('plus', { size: 16 })}
+          <span>Manual</span>
+        </button>
+        <button type="button" class="seg-btn ${activeMode === 'voice' ? 'is-active' : ''}" id="qa-mode-voice">
+          ${icon('mic', { size: 16 })}
+          <span>Voz o frase</span>
+        </button>
+      </div>
+    `;
+
+    if (activeMode === 'manual') {
+      const quickChips = QUICK_AMOUNTS.map((amt) => `
+        <button type="button" class="amount-chip" data-quick-amt="${amt}">
+          ${escapeHtml(formatCOP(amt))}
+        </button>
+      `).join('');
+
+      const accountOptions = accounts.map((a) => `
+        <option value="${escapeHtml(a.id)}" ${selectedAccountId === a.id ? 'selected' : ''}>${escapeHtml(a.name)}</option>
+      `).join('');
+
+      const toAccountOptions = accounts.map((a) => `
+        <option value="${escapeHtml(a.id)}" ${selectedToAccountId === a.id ? 'selected' : ''}>${escapeHtml(a.name)}</option>
+      `).join('');
+
+      const categoryMarkup = txType === 'transfer' ? '' : `
+        <div class="field">
+          <span class="field-label">Categoría</span>
+          <div class="category-grid" id="qa-cat-grid">
+            ${filteredCategories.map((c) => `
+              <button type="button" class="cat-tile ${selectedCategoryId === c.id ? 'is-selected' : ''}" data-cat-pick="${escapeHtml(c.id)}">
+                <span class="cat-tile-icon" style="background:${escapeHtml(c.color)}1C;color:${escapeHtml(c.color)}">
+                  ${icon(c.icon, { size: 16 })}
+                </span>
+                <span class="cat-tile-name">${escapeHtml(c.name)}</span>
+              </button>
+            `).join('')}
+          </div>
+        </div>
+      `;
+
+      sheet.bodyEl.innerHTML = `
+        ${modeSwitchMarkup}
+        <form id="qa-manual-form" class="form-stack" novalidate>
+          <div class="segmented cols-3">
+            <button type="button" class="seg-btn ${txType === 'expense' ? 'is-active' : ''}" data-type-pick="expense">Gasto</button>
+            <button type="button" class="seg-btn ${txType === 'income' ? 'is-active' : ''}" data-type-pick="income">Ingreso</button>
+            <button type="button" class="seg-btn ${txType === 'transfer' ? 'is-active' : ''}" data-type-pick="transfer">Transferir</button>
+          </div>
+
+          <div class="field">
+            <label class="field-label" for="qa-amount">Monto (COP sin decimales)</label>
+            <div class="amount-input-box">
+              <span class="amount-currency-prefix">$</span>
+              <input
+                id="qa-amount"
+                class="amount-input-big"
+                type="text"
+                inputmode="numeric"
+                autocomplete="off"
+                placeholder="0"
+                value="${escapeHtml(formatInputDigitsCOP(amountValue))}"
+                aria-describedby="qa-amount-error"
+              />
+            </div>
+            <div class="quick-amounts-row">${quickChips}</div>
+            <p class="field-error" id="qa-amount-error" hidden></p>
+          </div>
+
+          ${categoryMarkup}
+
+          <div class="${txType === 'transfer' ? 'field-row-2' : 'field-row-2'}">
+            <div class="field">
+              <label class="field-label" for="qa-account">${txType === 'transfer' ? 'Desde cuenta' : 'Cuenta'}</label>
+              <select id="qa-account">${accountOptions}</select>
+            </div>
+            ${txType === 'transfer' ? `
+              <div class="field">
+                <label class="field-label" for="qa-to-account">Hacia cuenta</label>
+                <select id="qa-to-account">${toAccountOptions}</select>
+              </div>
+            ` : `
+              <div class="field">
+                <label class="field-label" for="qa-date">Fecha</label>
+                <input id="qa-date" type="date" value="${escapeHtml(txDate)}" />
+              </div>
+            `}
+          </div>
+
+          ${txType === 'transfer' ? `
+            <div class="field">
+              <label class="field-label" for="qa-date">Fecha</label>
+              <input id="qa-date" type="date" value="${escapeHtml(txDate)}" />
+            </div>
+          ` : ''}
+
+          <div class="field">
+            <label class="field-label" for="qa-note">Nota (opcional)</label>
+            <input id="qa-note" type="text" maxlength="200" placeholder="Ej: Almuerzo ejecutivo" value="${escapeHtml(noteValue)}" />
+          </div>
+
+          <p class="field-error" id="qa-form-error" hidden></p>
+
+          <button type="submit" class="btn btn-primary btn-block mt-2" id="qa-save-btn">
+            ${icon('check', { size: 19 })}
+            <span>${isEditing ? 'Guardar cambios' : 'Guardar movimiento'}</span>
+          </button>
+        </form>
+      `;
+
+      bindManualEvents();
+    } else {
+      const listening = Boolean(speechCtrl?.isActive());
+      const fallbackBanner = voiceFallbackBanner ? `
+        <div class="alert-banner is-info mb-2" id="voice-fallback-banner">
+          <div class="alert-content">
+            <span class="alert-icon">${icon('mic-off', { size: 18 })}</span>
+            <div>
+              <p class="alert-title">Usa el dictado del teclado</p>
+              <p class="alert-sub">Toca el cuadro de texto de abajo y presiona el micrófono del teclado de tu iPhone para dictar sin fallas.</p>
+            </div>
+          </div>
+        </div>
+      ` : '';
+
+      const previewMarkup = parsedDrafts.length > 0 ? `
+        <div class="mt-3">
+          <div class="section-label">Revisa y confirma (${parsedDrafts.length})</div>
+          <div class="form-stack" id="voice-preview-list">
+            ${parsedDrafts.map((item, idx) => renderDraftCard(item, idx, accounts, allCategories)).join('')}
+          </div>
+          <p class="field-error mt-2" id="voice-save-error" hidden></p>
+          <button type="button" class="btn btn-primary btn-block mt-3" id="voice-confirm-save-btn">
+            ${icon('check', { size: 19 })}
+            <span>Confirmar y guardar ${parsedDrafts.length === 1 ? '1 movimiento' : `${parsedDrafts.length} movimientos`}</span>
+          </button>
+        </div>
+      ` : '';
+
+      sheet.bodyEl.innerHTML = `
+        ${modeSwitchMarkup}
+        ${fallbackBanner}
+        <div class="voice-hero">
+          <button type="button" class="mic-btn ${listening ? 'is-listening' : ''}" id="voice-mic-btn" aria-label="${listening ? 'Detener dictado' : 'Iniciar dictado por voz'}">
+            ${icon(listening ? 'x' : 'mic', { size: 30 })}
+          </button>
+          <p class="voice-status-text" id="voice-status">${escapeHtml(voiceStatus)}</p>
+          <p class="voice-examples">
+            Ej: "gasté 15 mil en almuerzo con Nequi", "ayer pagué 8 lucas de bus", "me entraron 2 millones" o varios en una sola frase.
+          </p>
+        </div>
+
+        <div class="field mt-3">
+          <label class="field-label" for="voice-text-input">Frase o dictado del teclado</label>
+          <textarea id="voice-text-input" placeholder="Ej: gasté 15 mil en almuerzo con Nequi y ayer pagué 8 lucas de bus">${escapeHtml(voiceText)}</textarea>
+          <button type="button" class="btn btn-soft btn-block" id="voice-parse-btn">
+            ${icon('sparkles', { size: 18 })}
+            <span>Interpretar frase</span>
+          </button>
+        </div>
+
+        ${previewMarkup}
+      `;
+
+      bindVoiceEvents();
+      if (voiceFallbackBanner && parsedDrafts.length === 0) {
+        const ta = sheet.bodyEl.querySelector('#voice-text-input');
+        ta?.focus();
+      }
+    }
+  }
+
+  function renderDraftCard(item, idx, accounts, allCategories) {
+    const typeLabel = item.type === 'income' ? 'Ingreso' : item.type === 'transfer' ? 'Transferencia' : 'Gasto';
+    const cats = getCategoriesForType(allCategories, item.type === 'transfer' ? 'expense' : item.type);
+    const catOptions = cats.map((c) => `
+      <option value="${escapeHtml(c.id)}" ${item.categoryId === c.id ? 'selected' : ''}>${escapeHtml(c.name)}</option>
+    `).join('');
+    const acctOptions = accounts.map((a) => `
+      <option value="${escapeHtml(a.id)}" ${item.accountId === a.id ? 'selected' : ''}>${escapeHtml(a.name)}</option>
+    `).join('');
+    const toAcctOptions = accounts.map((a) => `
+      <option value="${escapeHtml(a.id)}" ${item.toAccountId === a.id ? 'selected' : ''}>${escapeHtml(a.name)}</option>
+    `).join('');
+
+    const learnedBadge = item.learnedMatch
+      ? `<span class="badge badge-brand">Aprendido</span>`
+      : item.amount === null
+        ? `<span class="badge badge-danger">Falta monto</span>`
+        : '';
+
+    return `
+      <div class="preview-card" data-draft-idx="${idx}">
+        <div class="preview-card-head">
+          <div style="display:flex;align-items:center;gap:6px;min-width:0;">
+            <span class="badge ${item.type === 'income' ? 'badge-ok' : item.type === 'transfer' ? 'badge-info' : 'badge-danger'}">${escapeHtml(typeLabel)}</span>
+            ${learnedBadge}
+          </div>
+          <button type="button" class="card-link" data-remove-draft="${idx}" aria-label="Quitar movimiento">
+            ${icon('trash', { size: 16 })}
+          </button>
+        </div>
+        <p class="preview-source">"${escapeHtml(item.sourceClause)}"</p>
+        <div class="field-row-2">
+          <div class="field">
+            <label class="field-label">Tipo</label>
+            <select data-draft-field="type" data-idx="${idx}">
+              <option value="expense" ${item.type === 'expense' ? 'selected' : ''}>Gasto</option>
+              <option value="income" ${item.type === 'income' ? 'selected' : ''}>Ingreso</option>
+              <option value="transfer" ${item.type === 'transfer' ? 'selected' : ''}>Transferencia</option>
+            </select>
+          </div>
+          <div class="field">
+            <label class="field-label">Monto COP</label>
+            <input type="text" inputmode="numeric" data-draft-field="amount" data-idx="${idx}" placeholder="0" value="${escapeHtml(item.amount ? formatInputDigitsCOP(String(item.amount)) : '')}" />
+          </div>
+        </div>
+        <div class="field-row-2">
+          ${item.type === 'transfer' ? `
+            <div class="field">
+              <label class="field-label">Desde</label>
+              <select data-draft-field="accountId" data-idx="${idx}">${acctOptions}</select>
+            </div>
+            <div class="field">
+              <label class="field-label">Hacia</label>
+              <select data-draft-field="toAccountId" data-idx="${idx}">${toAcctOptions}</select>
+            </div>
+          ` : `
+            <div class="field">
+              <label class="field-label">Categoría</label>
+              <select data-draft-field="categoryId" data-idx="${idx}">${catOptions}</select>
+            </div>
+            <div class="field">
+              <label class="field-label">Cuenta</label>
+              <select data-draft-field="accountId" data-idx="${idx}">${acctOptions}</select>
+            </div>
+          `}
+        </div>
+        <div class="field-row-2">
+          <div class="field">
+            <label class="field-label">Fecha</label>
+            <input type="date" data-draft-field="date" data-idx="${idx}" value="${escapeHtml(item.date)}" />
+          </div>
+          <div class="field">
+            <label class="field-label">Nota</label>
+            <input type="text" maxlength="200" data-draft-field="note" data-idx="${idx}" value="${escapeHtml(item.note)}" />
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  function bindModeSwitch() {
+    sheet.bodyEl.querySelector('#qa-mode-manual')?.addEventListener('click', () => {
+      speechCtrl?.stop();
+      activeMode = 'manual';
+      render();
+    });
+    sheet.bodyEl.querySelector('#qa-mode-voice')?.addEventListener('click', () => {
+      activeMode = 'voice';
+      render();
+    });
+  }
+
+  function bindManualEvents() {
+    bindModeSwitch();
+
+    const amtInput = sheet.bodyEl.querySelector('#qa-amount');
+    const noteInput = sheet.bodyEl.querySelector('#qa-note');
+    const dateInput = sheet.bodyEl.querySelector('#qa-date');
+    const accountSelect = sheet.bodyEl.querySelector('#qa-account');
+    const toAccountSelect = sheet.bodyEl.querySelector('#qa-to-account');
+    const formError = sheet.bodyEl.querySelector('#qa-form-error');
+    const amountError = sheet.bodyEl.querySelector('#qa-amount-error');
+    const saveBtn = sheet.bodyEl.querySelector('#qa-save-btn');
+
+    amtInput?.addEventListener('input', () => {
+      const digits = amtInput.value.replace(/\D+/g, '');
+      amountValue = digits;
+      amtInput.value = formatInputDigitsCOP(digits);
+      amountError.hidden = true;
+    });
+
+    noteInput?.addEventListener('input', () => { noteValue = noteInput.value; });
+    dateInput?.addEventListener('change', () => { txDate = dateInput.value; });
+    accountSelect?.addEventListener('change', () => { selectedAccountId = accountSelect.value; });
+    toAccountSelect?.addEventListener('change', () => { selectedToAccountId = toAccountSelect.value; });
+
+    sheet.bodyEl.querySelectorAll('[data-type-pick]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        txType = btn.getAttribute('data-type-pick');
+        if (txType === 'transfer' && selectedToAccountId === selectedAccountId) {
+          selectedToAccountId = selectedAccountId === 'banco' ? 'nequi' : 'banco';
+        }
+        render();
+      });
+    });
+
+    sheet.bodyEl.querySelectorAll('[data-quick-amt]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        amountValue = btn.getAttribute('data-quick-amt');
+        if (amtInput) {
+          amtInput.value = formatInputDigitsCOP(amountValue);
+          amountError.hidden = true;
+        }
+      });
+    });
+
+    sheet.bodyEl.querySelectorAll('[data-cat-pick]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        selectedCategoryId = btn.getAttribute('data-cat-pick');
+        sheet.bodyEl.querySelectorAll('[data-cat-pick]').forEach((el) => {
+          el.classList.toggle('is-selected', el === btn);
+        });
+      });
+    });
+
+    const submitHandler = async (allowDuplicate = false) => {
+      if (isSaving) return;
+      isSaving = true;
+      if (saveBtn) saveBtn.disabled = true;
+      formError.hidden = true;
+      amountError.hidden = true;
+
+      const parsedAmt = parseCOPInput(amountValue || amtInput?.value || '');
+      if (Number.isNaN(parsedAmt) || parsedAmt <= 0) {
+        amountError.textContent = 'Ingresa un monto entero mayor a $0.';
+        amountError.hidden = false;
+        isSaving = false;
+        if (saveBtn) saveBtn.disabled = false;
+        amtInput?.focus();
+        return;
+      }
+
+      const result = await saveTransaction(
+        {
+          type: txType,
+          amount: parsedAmt,
+          categoryId: txType === 'transfer' ? TRANSFER_CATEGORY_ID : selectedCategoryId,
+          accountId: selectedAccountId,
+          toAccountId: txType === 'transfer' ? selectedToAccountId : null,
+          date: txDate || getTodayColombia(),
+          note: noteValue,
+        },
+        {
+          editingId: editingTx?.id || null,
+          submissionToken: allowDuplicate ? createSubmissionToken() : submissionToken,
+          allowDuplicate,
+        }
+      );
+
+      if (result.status === 'saved') {
+        sheet.close({ silent: true });
+        showToast(isEditing ? 'Movimiento actualizado' : 'Movimiento guardado', { type: 'success' });
+        return;
+      }
+
+      if (result.status === 'ignored_double_submit') {
+        isSaving = false;
+        return;
+      }
+
+      if (result.status === 'duplicate_warning') {
+        isSaving = false;
+        if (saveBtn) saveBtn.disabled = false;
+        const proceed = await confirmDialog({
+          title: '¿Movimiento repetido?',
+          message: `Acabas de guardar un movimiento igual por ${formatCOP(parsedAmt)}. ¿Quieres guardarlo de nuevo?`,
+          confirmLabel: 'Sí, guardar',
+          cancelLabel: 'Cancelar',
+        });
+        if (proceed) submitHandler(true);
+        return;
+      }
+
+      formError.textContent = result.errors?.[0] || 'Revisa los datos del movimiento.';
+      formError.hidden = false;
+      isSaving = false;
+      if (saveBtn) saveBtn.disabled = false;
+    };
+
+    sheet.bodyEl.querySelector('#qa-manual-form')?.addEventListener('submit', (e) => {
+      e.preventDefault();
+      submitHandler(false);
+    });
+  }
+
+  function runParse() {
+    const currentState = getState();
+    const res = parseUtterance(voiceText, {
+      defaultAccountId: currentState.settings.lastUsedAccountId || currentState.settings.defaultAccountId || 'efectivo',
+      learnedRules: currentState.learnedRules,
+      categories: currentState.categories,
+    });
+    parsedDrafts = res.items;
+    if (res.warnings.length > 0) {
+      voiceStatus = res.warnings[0];
+    } else {
+      voiceStatus = `Se detectaron ${parsedDrafts.length} movimiento(s). Revisa y confirma.`;
+    }
+    render();
+  }
+
+  function bindVoiceEvents() {
+    bindModeSwitch();
+    const textInput = sheet.bodyEl.querySelector('#voice-text-input');
+    const micBtn = sheet.bodyEl.querySelector('#voice-mic-btn');
+    const statusEl = sheet.bodyEl.querySelector('#voice-status');
+    const parseBtn = sheet.bodyEl.querySelector('#voice-parse-btn');
+    const saveBatchBtn = sheet.bodyEl.querySelector('#voice-confirm-save-btn');
+    const saveErrorEl = sheet.bodyEl.querySelector('#voice-save-error');
+
+    textInput?.addEventListener('input', () => {
+      voiceText = textInput.value;
+    });
+
+    if (!speechCtrl) {
+      speechCtrl = createSpeechController({
+        onStart: () => {
+          voiceStatus = 'Escuchando en español de Colombia...';
+          voiceFallbackBanner = false;
+          micBtn?.classList.add('is-listening');
+          if (statusEl) statusEl.textContent = voiceStatus;
+        },
+        onInterim: (text) => {
+          voiceText = text;
+          if (textInput) textInput.value = text;
+        },
+        onFinal: (text) => {
+          voiceText = text;
+          if (textInput) textInput.value = text;
+        },
+        onError: (err) => {
+          voiceStatus = err.message;
+          if (err.shouldFallbackToKeyboard) voiceFallbackBanner = true;
+          render();
+        },
+        onEnd: (finalText) => {
+          micBtn?.classList.remove('is-listening');
+          if (finalText) {
+            voiceText = finalText;
+            runParse();
+          } else {
+            if (statusEl) statusEl.textContent = voiceStatus;
+          }
+        },
+      });
+    }
+
+    micBtn?.addEventListener('click', () => {
+      if (speechCtrl.isActive()) {
+        speechCtrl.stop();
+        return;
+      }
+      const started = speechCtrl.start();
+      if (!started) {
+        voiceFallbackBanner = true;
+        render();
+      }
+    });
+
+    parseBtn?.addEventListener('click', () => {
+      voiceText = textInput?.value || voiceText;
+      runParse();
+    });
+
+    sheet.bodyEl.querySelectorAll('[data-remove-draft]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const idx = Number(btn.getAttribute('data-remove-draft'));
+        parsedDrafts = parsedDrafts.filter((_, i) => i !== idx);
+        render();
+      });
+    });
+
+    sheet.bodyEl.querySelectorAll('[data-draft-field]').forEach((field) => {
+      const idx = Number(field.getAttribute('data-idx'));
+      const key = field.getAttribute('data-draft-field');
+      const eventName = field.tagName === 'SELECT' || field.type === 'date' ? 'change' : 'input';
+      field.addEventListener(eventName, () => {
+        const draft = parsedDrafts[idx];
+        if (!draft) return;
+        if (key === 'amount') {
+          const digits = field.value.replace(/\D+/g, '');
+          draft.amount = digits ? Number(digits) : null;
+          field.value = formatInputDigitsCOP(digits);
+        } else if (key === 'type') {
+          draft.type = field.value;
+          if (draft.type === 'transfer') {
+            draft.categoryId = TRANSFER_CATEGORY_ID;
+            draft.toAccountId = draft.accountId === 'banco' ? 'nequi' : 'banco';
+          } else {
+            const cats = getCategoriesForType(getState().categories, draft.type);
+            draft.categoryId = cats[0]?.id || (draft.type === 'income' ? 'otros_ingresos' : 'otros_gastos');
+            draft.toAccountId = null;
+          }
+          render();
+        } else {
+          draft[key] = field.value;
+        }
+      });
+    });
+
+    saveBatchBtn?.addEventListener('click', async () => {
+      if (isSaving) return;
+      isSaving = true;
+      saveBatchBtn.disabled = true;
+      if (saveErrorEl) saveErrorEl.hidden = true;
+
+      const learnedCorrections = parsedDrafts
+        .filter((d) => d.type !== 'transfer' && d.categoryId && d.categoryId !== d.originalCategoryId)
+        .map((d) => ({
+          text: `${d.note || ''} ${d.sourceClause || ''}`,
+          categoryId: d.categoryId,
+          type: d.type,
+        }));
+
+      const result = await saveTransactionsBatch(parsedDrafts, {
+        submissionToken,
+        learnedCorrections,
+      });
+
+      if (result.status === 'saved') {
+        sheet.close({ silent: true });
+        const count = result.transactions.length;
+        const suffix = result.learnedCount > 0 ? ' · Categoría aprendida' : '';
+        showToast(
+          count === 1 ? `1 movimiento guardado${suffix}` : `${count} movimientos guardados${suffix}`,
+          { type: 'success' }
+        );
+        return;
+      }
+
+      if (result.status === 'ignored_double_submit') {
+        isSaving = false;
+        return;
+      }
+
+      if (saveErrorEl) {
+        saveErrorEl.textContent = result.errors?.[0] || 'Revisa los datos antes de guardar.';
+        saveErrorEl.hidden = false;
+      }
+      isSaving = false;
+      saveBatchBtn.disabled = false;
+    });
+  }
+
+  render();
+  return sheet;
+}

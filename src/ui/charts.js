@@ -1,0 +1,212 @@
+import { formatCOP, formatCompactCOP } from '../core/currency.js';
+import { escapeHtml } from './icons.js';
+
+/**
+ * Interactive SVG ring donut chart for monthly spending by category.
+ */
+export function renderCategoryDonut(
+  container,
+  breakdown,
+  { masked = false, onSelectCategory = null } = {}
+) {
+  if (!breakdown || breakdown.grandTotal <= 0 || breakdown.items.length === 0) {
+    container.innerHTML = `
+      <div class="empty-state" style="padding: 20px 12px;">
+        <p class="empty-desc">Sin gastos registrados en este mes para mostrar la distribución.</p>
+      </div>
+    `;
+    return;
+  }
+
+  let selectedId = null;
+  const radius = 72;
+  const strokeWidth = 24;
+  const circumference = 2 * Math.PI * radius;
+
+  const paint = () => {
+    let offset = 0;
+    const slicesMarkup = breakdown.items.map((item) => {
+      const fraction = item.total / breakdown.grandTotal;
+      const segLen = Math.max(0.5, fraction * circumference);
+      const dashArray = `${Math.max(0.5, segLen - (breakdown.items.length > 1 ? 2 : 0))} ${circumference}`;
+      const dashOffset = -offset;
+      offset += segLen;
+
+      const isActive = selectedId === null || selectedId === item.categoryId;
+      const opacity = isActive ? '1' : '0.3';
+      const sw = selectedId === item.categoryId ? strokeWidth + 4 : strokeWidth;
+
+      return `
+        <circle
+          class="donut-slice"
+          data-cat-id="${escapeHtml(item.categoryId)}"
+          cx="98"
+          cy="98"
+          r="${radius}"
+          fill="none"
+          stroke="${escapeHtml(item.color)}"
+          stroke-width="${sw}"
+          stroke-dasharray="${dashArray}"
+          stroke-dashoffset="${dashOffset}"
+          opacity="${opacity}"
+          transform="rotate(-90 98 98)"
+        >
+          <title>${escapeHtml(item.name)}: ${escapeHtml(formatCOP(item.total, { masked }))} (${item.percent}%)</title>
+        </circle>
+      `;
+    }).join('');
+
+    const activeItem = selectedId
+      ? breakdown.items.find((i) => i.categoryId === selectedId)
+      : null;
+
+    const centerLabel = activeItem ? activeItem.name : 'Total gastos';
+    const centerValue = activeItem
+      ? formatCOP(activeItem.total, { masked })
+      : formatCOP(breakdown.grandTotal, { masked });
+
+    const legendMarkup = breakdown.items.slice(0, 7).map((item) => `
+      <button type="button" class="legend-row ${selectedId === item.categoryId ? 'is-selected' : ''}" data-cat-id="${escapeHtml(item.categoryId)}">
+        <span class="legend-left">
+          <span class="legend-swatch" style="background:${escapeHtml(item.color)}"></span>
+          <span class="legend-name">${escapeHtml(item.name)}</span>
+        </span>
+        <span class="legend-right">
+          <span class="fw-700 amount">${escapeHtml(formatCOP(item.total, { masked }))}</span>
+          <span class="legend-pct num">${item.percent}%</span>
+        </span>
+      </button>
+    `).join('');
+
+    const moreCount = breakdown.items.length > 7 ? breakdown.items.length - 7 : 0;
+
+    container.innerHTML = `
+      <div class="donut-wrap">
+        <div class="donut-stage">
+          <svg class="donut-svg" viewBox="0 0 196 196" role="img" aria-label="Gráfica de gastos por categoría">
+            <circle cx="98" cy="98" r="${radius}" fill="none" stroke="var(--surface-muted)" stroke-width="${strokeWidth}" />
+            ${slicesMarkup}
+            <text x="98" y="90" text-anchor="middle" class="donut-center-label">${escapeHtml(centerLabel.slice(0, 18))}</text>
+            <text x="98" y="112" text-anchor="middle" class="donut-center-value">${escapeHtml(centerValue)}</text>
+          </svg>
+        </div>
+        <div class="chart-legend">
+          ${legendMarkup}
+          ${moreCount > 0 ? `<p class="text-muted" style="font-size:12px;text-align:center;">+ ${moreCount} categoría(s) más en Historial</p>` : ''}
+        </div>
+      </div>
+    `;
+
+    container.querySelectorAll('[data-cat-id]').forEach((el) => {
+      el.addEventListener('click', () => {
+        const id = el.getAttribute('data-cat-id');
+        if (selectedId === id && typeof onSelectCategory === 'function') {
+          onSelectCategory(id);
+          return;
+        }
+        selectedId = selectedId === id ? null : id;
+        paint();
+      });
+    });
+  };
+
+  paint();
+}
+
+/**
+ * Interactive SVG grouped column chart showing 6 consecutive months of Ingresos vs Gastos.
+ */
+export function renderSixMonthChart(container, series, { masked = false } = {}) {
+  if (!Array.isArray(series) || series.length === 0) {
+    container.innerHTML = '';
+    return;
+  }
+
+  const maxVal = Math.max(
+    1,
+    ...series.map((s) => Math.max(s.income || 0, s.expense || 0))
+  );
+  const hasAnyData = series.some((s) => (s.income || 0) > 0 || (s.expense || 0) > 0);
+  if (!hasAnyData) {
+    container.innerHTML = `
+      <div class="empty-state" style="padding: 18px 12px;">
+        <p class="empty-desc">Agrega ingresos o gastos para ver tu evolución de los últimos 6 meses.</p>
+      </div>
+    `;
+    return;
+  }
+
+  let selectedIdx = series.length - 1;
+  const W = 340;
+  const H = 178;
+  const padLeft = 48;
+  const padRight = 10;
+  const padTop = 14;
+  const padBottom = 30;
+  const plotW = W - padLeft - padRight;
+  const plotH = H - padTop - padBottom;
+  const slotW = plotW / series.length;
+  const barW = Math.min(16, Math.floor((slotW - 14) / 2));
+
+  const paint = () => {
+    const gridLevels = [0, 0.5, 1];
+    const gridMarkup = gridLevels.map((lvl) => {
+      const y = padTop + plotH * (1 - lvl);
+      const val = Math.round(maxVal * lvl);
+      return `
+        <line x1="${padLeft}" y1="${y}" x2="${W - padRight}" y2="${y}" stroke="var(--border)" stroke-width="1" stroke-dasharray="${lvl === 0 ? '' : '3 3'}" />
+        <text x="${padLeft - 6}" y="${y + 4}" text-anchor="end" fill="var(--text-muted)" font-size="10" font-weight="600">${escapeHtml(masked ? '•••' : formatCompactCOP(val))}</text>
+      `;
+    }).join('');
+
+    const barsMarkup = series.map((item, idx) => {
+      const cx = padLeft + slotW * idx + slotW / 2;
+      const incH = Math.max(item.income > 0 ? 3 : 0, Math.round((item.income / maxVal) * plotH));
+      const expH = Math.max(item.expense > 0 ? 3 : 0, Math.round((item.expense / maxVal) * plotH));
+      const incY = padTop + plotH - incH;
+      const expY = padTop + plotH - expH;
+      const isSelected = idx === selectedIdx;
+
+      return `
+        <g data-month-idx="${idx}" style="cursor:pointer;">
+          <rect x="${padLeft + slotW * idx + 2}" y="${padTop}" width="${slotW - 4}" height="${plotH + padBottom - 4}" rx="8" fill="${isSelected ? 'var(--surface-muted)' : 'transparent'}" />
+          <rect x="${cx - barW - 2}" y="${incY}" width="${barW}" height="${incH}" rx="4" fill="var(--income)" opacity="${isSelected ? 1 : 0.72}" />
+          <rect x="${cx + 2}" y="${expY}" width="${barW}" height="${expH}" rx="4" fill="var(--expense)" opacity="${isSelected ? 1 : 0.72}" />
+          <text x="${cx}" y="${H - 10}" text-anchor="middle" fill="${isSelected ? 'var(--text)' : 'var(--text-muted)'}" font-size="11" font-weight="${isSelected ? 700 : 600}">${escapeHtml(item.label)}</text>
+        </g>
+      `;
+    }).join('');
+
+    const sel = series[selectedIdx];
+    const netClass = sel.net >= 0 ? 'text-income' : 'text-expense';
+
+    container.innerHTML = `
+      <div class="chart-key-row">
+        <div class="chart-key-items">
+          <span class="chart-key-item"><span class="legend-swatch" style="background:var(--income)"></span>Ingresos</span>
+          <span class="chart-key-item"><span class="legend-swatch" style="background:var(--expense)"></span>Gastos</span>
+        </div>
+        <span class="text-muted" style="font-size:11px;">Toca un mes</span>
+      </div>
+      <svg class="bar-chart-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="Evolución de ingresos y gastos en los últimos 6 meses">
+        ${gridMarkup}
+        ${barsMarkup}
+      </svg>
+      <div class="chart-detail-pill">
+        <span class="fw-700">${escapeHtml(sel.fullLabel)}</span>
+        <span class="amount text-income">${masked ? escapeHtml(formatCOP(0, { masked })) : `+${escapeHtml(formatCOP(sel.income))}`}</span>
+        <span class="amount text-expense">${masked ? escapeHtml(formatCOP(0, { masked })) : `-${escapeHtml(formatCOP(sel.expense))}`}</span>
+        <span class="amount fw-700 ${netClass}">${sel.net >= 0 ? 'Balance ' : 'Déficit '}${escapeHtml(formatCOP(Math.abs(sel.net), { masked }))}</span>
+      </div>
+    `;
+
+    container.querySelectorAll('[data-month-idx]').forEach((el) => {
+      el.addEventListener('click', () => {
+        selectedIdx = Number(el.getAttribute('data-month-idx'));
+        paint();
+      });
+    });
+  };
+
+  paint();
+}

@@ -1,0 +1,568 @@
+import { DEFAULT_SETTINGS, TRANSFER_CATEGORY_ID } from '../core/constants.js';
+import { addDays, getColombiaISO, getCurrentMonthColombia, getTodayColombia } from '../core/colombia-time.js';
+import { buildLearnedRules } from '../core/learning.js';
+import { getRecurringDueInfo } from '../core/calculations.js';
+import { findPotentialDuplicate, validateBudget, validateGoal, validateRecurring, validateTransaction } from '../core/validation.js';
+import {
+  clearAllUserData,
+  deleteBudgetRecord,
+  deleteGoalRecord,
+  deleteLearnedRuleRecord,
+  deleteRecurringRecord,
+  deleteTransactionRecord,
+  exportFullBackup,
+  importFullBackup,
+  importTransactionsMerge,
+  initRepository,
+  saveAccountRecord,
+  saveBudgetRecord,
+  saveGoalRecord,
+  saveLearnedRulesBatch,
+  saveRecurringRecord,
+  saveSettingsRecord,
+  saveTransactionRecord,
+  saveTransactionsBatchRecords,
+} from '../db/repository.js';
+
+function createId(prefix) {
+  const rand = typeof crypto !== 'undefined' && crypto.randomUUID
+    ? crypto.randomUUID().slice(0, 8)
+    : Math.random().toString(36).slice(2, 10);
+  return `${prefix}_${Date.now()}_${rand}`;
+}
+
+export function createSubmissionToken() {
+  return createId('sub');
+}
+
+const listeners = new Set();
+const inFlightTokens = new Set();
+const completedTokens = new Set();
+const undoStack = new Map();
+
+let state = {
+  ready: false,
+  activeTab: 'inicio',
+  selectedMonth: getCurrentMonthColombia(),
+  budgetSection: 'presupuestos', // 'presupuestos' | 'metas' | 'pagos'
+  historyFilters: {
+    query: '',
+    type: 'all',
+    accountId: 'all',
+    categoryId: 'all',
+    datePreset: 'all',
+    dateFrom: '',
+    dateTo: '',
+  },
+  accounts: [],
+  categories: [],
+  transactions: [],
+  budgets: [],
+  goals: [],
+  recurring: [],
+  learnedRules: [],
+  settings: { ...DEFAULT_SETTINGS },
+};
+
+function notify(reason = 'update') {
+  for (const listener of listeners) {
+    try {
+      listener(state, reason);
+    } catch (err) {
+      console.error('State listener error:', err);
+    }
+  }
+}
+
+export function subscribe(listener) {
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+}
+
+export function getState() {
+  return state;
+}
+
+export function getMaps() {
+  return {
+    accountsMap: Object.fromEntries(state.accounts.map((a) => [a.id, a])),
+    categoriesMap: Object.fromEntries(state.categories.map((c) => [c.id, c])),
+  };
+}
+
+export async function initializeAppState() {
+  const data = await initRepository();
+  state = {
+    ...state,
+    ...data,
+    ready: true,
+    selectedMonth: getCurrentMonthColombia(),
+  };
+  notify('init');
+  return state;
+}
+
+export function setActiveTab(tab) {
+  if (state.activeTab === tab) return;
+  state = { ...state, activeTab: tab };
+  notify('tab');
+}
+
+export function setSelectedMonth(monthKey) {
+  if (state.selectedMonth === monthKey) return;
+  state = { ...state, selectedMonth: monthKey };
+  notify('month');
+}
+
+export function setBudgetSection(section) {
+  if (state.budgetSection === section) return;
+  state = { ...state, budgetSection: section };
+  notify('budgetSection');
+}
+
+export function updateHistoryFilters(patch, { replace = false } = {}) {
+  const defaults = {
+    query: '',
+    type: 'all',
+    accountId: 'all',
+    categoryId: 'all',
+    datePreset: 'all',
+    dateFrom: '',
+    dateTo: '',
+  };
+  state = {
+    ...state,
+    historyFilters: replace ? { ...defaults, ...patch } : { ...state.historyFilters, ...patch },
+  };
+  notify('filters');
+}
+
+export async function updateSettings(patch) {
+  const nextSettings = { ...state.settings, ...patch, id: DEFAULT_SETTINGS.id };
+  await saveSettingsRecord(nextSettings);
+  state = { ...state, settings: nextSettings };
+  notify('settings');
+  return nextSettings;
+}
+
+export async function togglePrivacyMode() {
+  return updateSettings({ privacyMode: !state.settings.privacyMode });
+}
+
+export async function snoozeBackupReminder(days = 7) {
+  const until = addDays(getTodayColombia(), days);
+  return updateSettings({ backupReminderSnoozedUntil: until });
+}
+
+export async function updateAccountInitialBalance(accountId, initialBalance) {
+  const account = state.accounts.find((a) => a.id === accountId);
+  if (!account) throw new Error('Cuenta no encontrada.');
+  const cleanBalance = Math.round(Number(initialBalance) || 0);
+  const updated = { ...account, initialBalance: cleanBalance };
+  await saveAccountRecord(updated);
+  state = {
+    ...state,
+    accounts: state.accounts.map((a) => (a.id === accountId ? updated : a)),
+  };
+  notify('accounts');
+  return updated;
+}
+
+/**
+ * Save a single transaction (create or edit) with double-save token lock and optional duplicate check.
+ */
+export async function saveTransaction(
+  draft,
+  {
+    editingId = null,
+    submissionToken = null,
+    allowDuplicate = false,
+  } = {}
+) {
+  if (submissionToken) {
+    if (inFlightTokens.has(submissionToken) || completedTokens.has(submissionToken)) {
+      return { status: 'ignored_double_submit' };
+    }
+    inFlightTokens.add(submissionToken);
+  }
+
+  try {
+    const clean = {
+      type: draft.type,
+      amount: Math.round(Number(draft.amount)),
+      categoryId: draft.type === 'transfer' ? TRANSFER_CATEGORY_ID : draft.categoryId,
+      accountId: draft.accountId,
+      toAccountId: draft.type === 'transfer' ? draft.toAccountId : null,
+      date: draft.date || getTodayColombia(),
+      note: String(draft.note || '').trim(),
+    };
+
+    const validation = validateTransaction(clean, {
+      accounts: state.accounts,
+      categories: state.categories,
+    });
+    if (!validation.valid) {
+      return { status: 'invalid', errors: validation.errors, fieldErrors: validation.fieldErrors };
+    }
+
+    if (!editingId && !allowDuplicate) {
+      const dup = findPotentialDuplicate(clean, state.transactions, {
+        windowMs: 60_000,
+        nowMs: Date.now(),
+      });
+      if (dup) {
+        return { status: 'duplicate_warning', duplicate: dup };
+      }
+    }
+
+    const nowISO = getColombiaISO();
+    const existing = editingId ? state.transactions.find((t) => t.id === editingId) : null;
+    const record = {
+      ...clean,
+      id: existing ? existing.id : createId('tx'),
+      createdAt: existing ? existing.createdAt : nowISO,
+      updatedAt: nowISO,
+    };
+
+    await saveTransactionRecord(record);
+
+    const nextTxs = existing
+      ? state.transactions.map((t) => (t.id === existing.id ? record : t))
+      : [record, ...state.transactions];
+
+    const settingsPatch = { lastUsedAccountId: record.accountId };
+    if (record.type === 'expense') settingsPatch.lastUsedExpenseCategoryId = record.categoryId;
+    if (record.type === 'income') settingsPatch.lastUsedIncomeCategoryId = record.categoryId;
+    const nextSettings = { ...state.settings, ...settingsPatch, id: DEFAULT_SETTINGS.id };
+    await saveSettingsRecord(nextSettings);
+
+    state = { ...state, transactions: nextTxs, settings: nextSettings };
+    if (submissionToken) completedTokens.add(submissionToken);
+    notify('transactions');
+    return { status: 'saved', transaction: record };
+  } finally {
+    if (submissionToken) inFlightTokens.delete(submissionToken);
+  }
+}
+
+/**
+ * Save multiple transactions from voice/smart-text confirmation and persist learned category corrections.
+ */
+export async function saveTransactionsBatch(items, { submissionToken = null, learnedCorrections = [] } = {}) {
+  if (submissionToken) {
+    if (inFlightTokens.has(submissionToken) || completedTokens.has(submissionToken)) {
+      return { status: 'ignored_double_submit' };
+    }
+    inFlightTokens.add(submissionToken);
+  }
+
+  try {
+    if (!Array.isArray(items) || items.length === 0) {
+      return { status: 'invalid', errors: ['No hay movimientos para guardar.'] };
+    }
+
+    const nowISO = getColombiaISO();
+    const records = [];
+    const errors = [];
+
+    for (let i = 0; i < items.length; i += 1) {
+      const draft = items[i];
+      const clean = {
+        type: draft.type,
+        amount: Math.round(Number(draft.amount)),
+        categoryId: draft.type === 'transfer' ? TRANSFER_CATEGORY_ID : draft.categoryId,
+        accountId: draft.accountId,
+        toAccountId: draft.type === 'transfer' ? draft.toAccountId : null,
+        date: draft.date || getTodayColombia(),
+        note: String(draft.note || '').trim(),
+      };
+      const v = validateTransaction(clean, { accounts: state.accounts, categories: state.categories });
+      if (!v.valid) {
+        errors.push(`Movimiento ${i + 1}: ${v.errors[0]}`);
+      } else {
+        records.push({
+          ...clean,
+          id: createId('tx'),
+          createdAt: nowISO,
+          updatedAt: nowISO,
+        });
+      }
+    }
+
+    if (errors.length > 0) {
+      return { status: 'invalid', errors };
+    }
+
+    await saveTransactionsBatchRecords(records);
+
+    // Apply category learning corrections
+    let nextRules = state.learnedRules;
+    let learnedCount = 0;
+    if (Array.isArray(learnedCorrections) && learnedCorrections.length > 0) {
+      for (const corr of learnedCorrections) {
+        const beforeLen = JSON.stringify(nextRules);
+        nextRules = buildLearnedRules(corr.text, corr.categoryId, corr.type, nextRules, nowISO);
+        if (JSON.stringify(nextRules) !== beforeLen) learnedCount += 1;
+      }
+      await saveLearnedRulesBatch(nextRules);
+    }
+
+    const last = records[records.length - 1];
+    const settingsPatch = { lastUsedAccountId: last.accountId };
+    if (last.type === 'expense') settingsPatch.lastUsedExpenseCategoryId = last.categoryId;
+    if (last.type === 'income') settingsPatch.lastUsedIncomeCategoryId = last.categoryId;
+    const nextSettings = { ...state.settings, ...settingsPatch, id: DEFAULT_SETTINGS.id };
+    await saveSettingsRecord(nextSettings);
+
+    state = {
+      ...state,
+      transactions: [...records, ...state.transactions],
+      learnedRules: nextRules,
+      settings: nextSettings,
+    };
+    if (submissionToken) completedTokens.add(submissionToken);
+    notify('transactions');
+    return { status: 'saved', transactions: records, learnedCount };
+  } finally {
+    if (submissionToken) inFlightTokens.delete(submissionToken);
+  }
+}
+
+export async function deleteTransaction(id) {
+  const existing = state.transactions.find((t) => t.id === id);
+  if (!existing) return null;
+  await deleteTransactionRecord(id);
+  undoStack.set(id, { ...existing });
+  state = {
+    ...state,
+    transactions: state.transactions.filter((t) => t.id !== id),
+  };
+  notify('transactions');
+  return existing;
+}
+
+export async function undoDeleteTransaction(id) {
+  const snapshot = undoStack.get(id);
+  if (!snapshot) return false;
+  await saveTransactionRecord(snapshot);
+  undoStack.delete(id);
+  state = {
+    ...state,
+    transactions: [snapshot, ...state.transactions],
+  };
+  notify('transactions');
+  return true;
+}
+
+export async function saveBudget(categoryId, monthlyLimit) {
+  const clean = { categoryId, monthlyLimit: Math.round(Number(monthlyLimit)) };
+  const v = validateBudget(clean);
+  if (!v.valid) return { status: 'invalid', errors: v.errors };
+  await saveBudgetRecord(clean);
+  const exists = state.budgets.some((b) => b.categoryId === categoryId);
+  state = {
+    ...state,
+    budgets: exists
+      ? state.budgets.map((b) => (b.categoryId === categoryId ? clean : b))
+      : [...state.budgets, clean],
+  };
+  notify('budgets');
+  return { status: 'saved', budget: clean };
+}
+
+export async function deleteBudget(categoryId) {
+  await deleteBudgetRecord(categoryId);
+  state = {
+    ...state,
+    budgets: state.budgets.filter((b) => b.categoryId !== categoryId),
+  };
+  notify('budgets');
+}
+
+export async function saveGoal(draft, editingId = null) {
+  const clean = {
+    name: String(draft.name || '').trim(),
+    targetAmount: Math.round(Number(draft.targetAmount)),
+    savedAmount: Math.round(Number(draft.savedAmount || 0)),
+    targetDate: draft.targetDate || '',
+  };
+  const v = validateGoal(clean);
+  if (!v.valid) return { status: 'invalid', errors: v.errors };
+  const existing = editingId ? state.goals.find((g) => g.id === editingId) : null;
+  const record = {
+    ...clean,
+    id: existing ? existing.id : createId('goal'),
+    createdAt: existing ? existing.createdAt : getColombiaISO(),
+  };
+  await saveGoalRecord(record);
+  state = {
+    ...state,
+    goals: existing
+      ? state.goals.map((g) => (g.id === existing.id ? record : g))
+      : [...state.goals, record],
+  };
+  notify('goals');
+  return { status: 'saved', goal: record };
+}
+
+export async function contributeToGoal(goalId, amount, { recordExpense = false, accountId = null } = {}) {
+  const goal = state.goals.find((g) => g.id === goalId);
+  if (!goal) return { status: 'invalid', errors: ['Meta no encontrada.'] };
+  const cleanAmt = Math.round(Number(amount));
+  if (!Number.isFinite(cleanAmt) || cleanAmt <= 0) {
+    return { status: 'invalid', errors: ['Ingresa un monto entero mayor a $0.'] };
+  }
+  const updated = { ...goal, savedAmount: Math.max(0, Math.round(Number(goal.savedAmount) || 0) + cleanAmt) };
+  await saveGoalRecord(updated);
+  state = {
+    ...state,
+    goals: state.goals.map((g) => (g.id === goalId ? updated : g)),
+  };
+
+  if (recordExpense && accountId) {
+    await saveTransaction(
+      {
+        type: 'expense',
+        amount: cleanAmt,
+        categoryId: 'otros_gastos',
+        accountId,
+        date: getTodayColombia(),
+        note: `Ahorro: ${goal.name}`,
+      },
+      { allowDuplicate: true }
+    );
+  } else {
+    notify('goals');
+  }
+
+  return { status: 'saved', goal: updated };
+}
+
+export async function deleteGoal(id) {
+  await deleteGoalRecord(id);
+  state = { ...state, goals: state.goals.filter((g) => g.id !== id) };
+  notify('goals');
+}
+
+export async function saveRecurring(draft, editingId = null) {
+  const clean = {
+    name: String(draft.name || '').trim(),
+    amount: Math.round(Number(draft.amount)),
+    categoryId: draft.categoryId,
+    accountId: draft.accountId,
+    frequency: draft.frequency || 'mensual',
+    dueDay: Math.round(Number(draft.dueDay || 1)),
+    dueMonth: draft.frequency === 'anual' ? Math.round(Number(draft.dueMonth || 1)) : null,
+    notifyDaysBefore: Math.max(0, Math.min(30, Math.round(Number(draft.notifyDaysBefore ?? 3)))),
+    active: draft.active !== false,
+  };
+  const v = validateRecurring(clean);
+  if (!v.valid) return { status: 'invalid', errors: v.errors };
+  const existing = editingId ? state.recurring.find((r) => r.id === editingId) : null;
+  const record = {
+    ...clean,
+    id: existing ? existing.id : createId('rec'),
+    paidPeriods: existing?.paidPeriods || [],
+    createdAt: existing ? existing.createdAt : getColombiaISO(),
+  };
+  await saveRecurringRecord(record);
+  state = {
+    ...state,
+    recurring: existing
+      ? state.recurring.map((r) => (r.id === existing.id ? record : r))
+      : [...state.recurring, record],
+  };
+  notify('recurring');
+  return { status: 'saved', recurring: record };
+}
+
+export async function toggleRecurringActive(id) {
+  const item = state.recurring.find((r) => r.id === id);
+  if (!item) return;
+  const updated = { ...item, active: item.active === false };
+  await saveRecurringRecord(updated);
+  state = {
+    ...state,
+    recurring: state.recurring.map((r) => (r.id === id ? updated : r)),
+  };
+  notify('recurring');
+}
+
+export async function markRecurringPaid(recurringId, { recordTransaction = true } = {}) {
+  const item = state.recurring.find((r) => r.id === recurringId);
+  if (!item) return { status: 'invalid', errors: ['Pago fijo no encontrado.'] };
+
+  const today = getTodayColombia();
+  const dueInfo = getRecurringDueInfo(item, today);
+  if (dueInfo.isPaid) {
+    return { status: 'already_paid', dueInfo };
+  }
+
+  const paidPeriods = [...(Array.isArray(item.paidPeriods) ? item.paidPeriods : []), dueInfo.periodKey];
+  const updatedItem = { ...item, paidPeriods };
+  await saveRecurringRecord(updatedItem);
+
+  state = {
+    ...state,
+    recurring: state.recurring.map((r) => (r.id === recurringId ? updatedItem : r)),
+  };
+
+  if (recordTransaction) {
+    await saveTransaction(
+      {
+        type: 'expense',
+        amount: item.amount,
+        categoryId: item.categoryId,
+        accountId: item.accountId,
+        date: today,
+        note: `Pago fijo: ${item.name}`,
+      },
+      { allowDuplicate: true }
+    );
+  } else {
+    notify('recurring');
+  }
+
+  return { status: 'paid', recurring: updatedItem, periodKey: dueInfo.periodKey };
+}
+
+export async function deleteRecurring(id) {
+  await deleteRecurringRecord(id);
+  state = { ...state, recurring: state.recurring.filter((r) => r.id !== id) };
+  notify('recurring');
+}
+
+export async function deleteLearnedRule(id) {
+  await deleteLearnedRuleRecord(id);
+  state = { ...state, learnedRules: state.learnedRules.filter((r) => r.id !== id) };
+  notify('learnedRules');
+}
+
+export async function performBackupExport() {
+  const { payload, updatedSettings } = await exportFullBackup();
+  state = { ...state, settings: updatedSettings };
+  notify('settings');
+  return payload;
+}
+
+export async function performBackupImport(payload, mode = 'replace') {
+  const data = await importFullBackup(payload, mode);
+  state = { ...state, ...data };
+  notify('import');
+  return state;
+}
+
+export async function performCSVImport(transactions) {
+  const merged = await importTransactionsMerge(transactions);
+  state = { ...state, transactions: merged };
+  notify('transactions');
+  return merged.length;
+}
+
+export async function resetAllData() {
+  const data = await clearAllUserData();
+  undoStack.clear();
+  state = { ...state, ...data, selectedMonth: getCurrentMonthColombia() };
+  notify('reset');
+  return state;
+}
