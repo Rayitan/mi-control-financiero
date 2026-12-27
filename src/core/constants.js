@@ -1,5 +1,6 @@
 export const DB_NAME = 'mis_finanzas_db';
 export const SCHEMA_VERSION = 1;
+export const APP_VERSION = '1.1.0';
 export const APP_NAME = 'Mis Finanzas';
 export const TRANSFER_CATEGORY_ID = 'transferencia';
 export const MAX_AMOUNT_COP = 999_999_999_999;
@@ -19,6 +20,7 @@ export const DEFAULT_ACCOUNTS = Object.freeze([
     icon: 'wallet',
     initialBalance: 0,
     order: 1,
+    hidden: false,
   },
   {
     id: 'nequi',
@@ -27,6 +29,16 @@ export const DEFAULT_ACCOUNTS = Object.freeze([
     icon: 'smartphone',
     initialBalance: 0,
     order: 2,
+    hidden: false,
+  },
+  {
+    id: 'daviplata',
+    name: 'Daviplata',
+    color: '#DC2626',
+    icon: 'smartphone',
+    initialBalance: 0,
+    order: 3,
+    hidden: false,
   },
   {
     id: 'banco',
@@ -34,27 +46,65 @@ export const DEFAULT_ACCOUNTS = Object.freeze([
     color: '#2563EB',
     icon: 'landmark',
     initialBalance: 0,
-    order: 3,
+    order: 4,
+    hidden: false,
   },
 ]);
 
 export const DEFAULT_CATEGORIES = Object.freeze([
   // Gastos
-  { id: 'alimentacion', name: 'Alimentación', type: 'expense', color: '#E15A34', icon: 'utensils', order: 1 },
-  { id: 'mercado', name: 'Mercado', type: 'expense', color: '#0F8A5F', icon: 'shopping-cart', order: 2 },
-  { id: 'transporte', name: 'Transporte', type: 'expense', color: '#2563EB', icon: 'bus', order: 3 },
-  { id: 'vivienda', name: 'Vivienda', type: 'expense', color: '#7C5A3B', icon: 'home', order: 4 },
-  { id: 'servicios', name: 'Servicios', type: 'expense', color: '#0891B2', icon: 'zap', order: 5 },
-  { id: 'salud', name: 'Salud', type: 'expense', color: '#DC2626', icon: 'heart', order: 6 },
-  { id: 'entretenimiento', name: 'Entretenimiento', type: 'expense', color: '#D97706', icon: 'film', order: 7 },
-  { id: 'educacion', name: 'Educación', type: 'expense', color: '#4F46E5', icon: 'book', order: 8 },
-  { id: 'ropa', name: 'Ropa y cuidado', type: 'expense', color: '#C02673', icon: 'shopping-bag', order: 9 },
-  { id: 'otros_gastos', name: 'Otros gastos', type: 'expense', color: '#64748B', icon: 'tag', order: 10 },
+  { id: 'alimentacion', name: 'Alimentación', type: 'expense', color: '#E15A34', icon: 'utensils', order: 1, hidden: false },
+  { id: 'mercado', name: 'Mercado', type: 'expense', color: '#0F8A5F', icon: 'shopping-cart', order: 2, hidden: false },
+  { id: 'transporte', name: 'Transporte', type: 'expense', color: '#2563EB', icon: 'bus', order: 3, hidden: false },
+  { id: 'vivienda', name: 'Vivienda', type: 'expense', color: '#7C5A3B', icon: 'home', order: 4, hidden: false },
+  { id: 'servicios', name: 'Servicios', type: 'expense', color: '#0891B2', icon: 'zap', order: 5, hidden: false },
+  { id: 'salud', name: 'Salud', type: 'expense', color: '#DC2626', icon: 'heart', order: 6, hidden: false },
+  { id: 'entretenimiento', name: 'Entretenimiento', type: 'expense', color: '#D97706', icon: 'film', order: 7, hidden: false },
+  { id: 'educacion', name: 'Educación', type: 'expense', color: '#4F46E5', icon: 'book', order: 8, hidden: false },
+  { id: 'ropa', name: 'Ropa y cuidado', type: 'expense', color: '#C02673', icon: 'shopping-bag', order: 9, hidden: false },
+  { id: 'otros_gastos', name: 'Otros gastos', type: 'expense', color: '#64748B', icon: 'tag', order: 10, hidden: false },
   // Ingresos
-  { id: 'salario', name: 'Salario', type: 'income', color: '#0D7C5F', icon: 'briefcase', order: 1 },
-  { id: 'freelance', name: 'Freelance', type: 'income', color: '#0E7490', icon: 'laptop', order: 2 },
-  { id: 'negocio', name: 'Negocio', type: 'income', color: '#B45309', icon: 'store', order: 3 },
-  { id: 'otros_ingresos', name: 'Otros ingresos', type: 'income', color: '#475569', icon: 'coins', order: 4 },
+  { id: 'salario', name: 'Salario', type: 'income', color: '#0D7C5F', icon: 'briefcase', order: 1, hidden: false },
+  { id: 'freelance', name: 'Freelance', type: 'income', color: '#0E7490', icon: 'laptop', order: 2, hidden: false },
+  { id: 'negocio', name: 'Negocio', type: 'income', color: '#B45309', icon: 'store', order: 3, hidden: false },
+  { id: 'otros_ingresos', name: 'Otros ingresos', type: 'income', color: '#475569', icon: 'coins', order: 4, hidden: false },
+]);
+
+export const ACCOUNT_COLORS = Object.freeze([
+  '#0F8A5F', '#C02673', '#DC2626', '#2563EB',
+  '#0891B2', '#D97706', '#4F46E5', '#64748B',
+]);
+
+export const ACCOUNT_ICONS = Object.freeze([
+  { id: 'wallet', label: 'Billetera' },
+  { id: 'smartphone', label: 'Celular' },
+  { id: 'landmark', label: 'Banco' },
+  { id: 'coins', label: 'Ahorros' },
+  { id: 'briefcase', label: 'Trabajo' },
+  { id: 'shield', label: 'Reserva' },
+]);
+
+export const CATEGORY_COLORS = Object.freeze([
+  '#E15A34', '#0F8A5F', '#2563EB', '#7C5A3B',
+  '#0891B2', '#DC2626', '#D97706', '#4F46E5',
+  '#C02673', '#64748B',
+]);
+
+export const CATEGORY_ICONS = Object.freeze([
+  { id: 'utensils', label: 'Comida' },
+  { id: 'shopping-cart', label: 'Mercado' },
+  { id: 'bus', label: 'Transporte' },
+  { id: 'home', label: 'Hogar' },
+  { id: 'zap', label: 'Servicios' },
+  { id: 'heart', label: 'Salud' },
+  { id: 'film', label: 'Ocio' },
+  { id: 'book', label: 'Estudio' },
+  { id: 'shopping-bag', label: 'Compras' },
+  { id: 'tag', label: 'Otro' },
+  { id: 'briefcase', label: 'Salario' },
+  { id: 'laptop', label: 'Freelance' },
+  { id: 'store', label: 'Negocio' },
+  { id: 'coins', label: 'Ingreso' },
 ]);
 
 export const QUICK_AMOUNTS = Object.freeze([5000, 10000, 15000, 20000, 50000]);
@@ -71,6 +121,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
   lastBackupAt: null,
   backupReminderSnoozedUntil: null,
   firstUsedAt: null,
+  daviplataMigrated: false,
 });
 
 export const BACKUP_REMINDER_MIN_TX = 5;
