@@ -13,14 +13,21 @@ import {
 import { normalizeText } from './learning.js';
 
 /**
- * Calculate balance per account and total balance across all accounts.
- * Transfers move funds between accounts without changing totalBalance.
+ * Calculate ledger balance per account, available cash across non-credit accounts,
+ * and debt across credit card accounts (never summing card debt into available funds).
+ * Transfers move funds between accounts; paying a credit card from an asset account
+ * decreases available cash and decreases card debt while keeping netWorth invariant.
  */
 export function calculateAccountBalances(accounts = [], transactions = []) {
+  const accountsById = new Map(accounts.map((a) => [a.id, a]));
   const byAccount = {};
+
   for (const acc of accounts) {
-    const initial = Math.round(Number(acc.initialBalance) || 0);
-    byAccount[acc.id] = initial;
+    if (acc.kind === 'credit' && acc.initialDebt !== undefined) {
+      byAccount[acc.id] = -Math.abs(Math.round(Number(acc.initialDebt) || 0));
+    } else {
+      byAccount[acc.id] = Math.round(Number(acc.initialBalance) || 0);
+    }
   }
 
   for (const tx of transactions) {
@@ -43,8 +50,67 @@ export function calculateAccountBalances(accounts = [], transactions = []) {
     }
   }
 
-  const totalBalance = Object.values(byAccount).reduce((sum, val) => sum + val, 0);
-  return { byAccount, totalBalance };
+  const creditDebtByAccount = {};
+  const creditOverpaymentByAccount = {};
+  let totalAvailable = 0;
+  let totalCreditDebt = 0;
+  let totalCreditOverpayment = 0;
+
+  for (const [accId, bal] of Object.entries(byAccount)) {
+    const acc = accountsById.get(accId);
+    if (acc?.kind === 'credit') {
+      const debt = Math.max(0, -bal);
+      const overpayment = Math.max(0, bal);
+      creditDebtByAccount[accId] = debt;
+      creditOverpaymentByAccount[accId] = overpayment;
+      totalCreditDebt += debt;
+      totalCreditOverpayment += overpayment;
+    } else {
+      totalAvailable += bal;
+    }
+  }
+
+  const netWorth = totalAvailable - totalCreditDebt + totalCreditOverpayment;
+
+  return {
+    byAccount,
+    creditDebtByAccount,
+    creditOverpaymentByAccount,
+    totalAvailable,
+    totalBalance: totalAvailable,
+    totalCreditDebt,
+    totalCreditOverpayment,
+    netWorth,
+  };
+}
+
+/**
+ * Filter monthly expenses for Dashboard charts (strictly excludes transfers/card payments).
+ */
+export function filterExpensesForDashboard(
+  transactions = [],
+  accounts = [],
+  { monthKey, accountId = 'all', categoryId = 'all' } = {}
+) {
+  const accountsById = new Map(accounts.map((a) => [a.id, a]));
+  return transactions.filter((tx) => {
+    if (tx.type !== 'expense') return false;
+    if (monthKey && getMonthKeyFromDate(tx.date) !== monthKey) return false;
+    const amount = Math.round(Number(tx.amount) || 0);
+    if (amount <= 0) return false;
+    if (accountId === 'assets') {
+      if (accountsById.get(tx.accountId)?.kind === 'credit') return false;
+    } else if (accountId === 'credit') {
+      if (accountsById.get(tx.accountId)?.kind !== 'credit') return false;
+    } else if (accountId && accountId !== 'all') {
+      if (tx.accountId !== accountId) return false;
+    }
+    if (categoryId && categoryId !== 'all') {
+      const key = tx.categoryId || 'otros_gastos';
+      if (key !== categoryId) return false;
+    }
+    return true;
+  });
 }
 
 /**
@@ -98,14 +164,22 @@ export function compareWithPreviousMonth(transactions = [], monthKey) {
   };
 }
 
-export function calculateCategoryBreakdown(transactions = [], categories = [], monthKey, type = 'expense') {
+export function calculateCategoryBreakdown(
+  transactions = [],
+  categories = [],
+  monthKey,
+  type = 'expense',
+  { accountId = 'all', categoryId = 'all', accounts = [] } = {}
+) {
   const catMap = new Map(categories.map((c) => [c.id, c]));
   const totals = new Map();
   let grandTotal = 0;
 
-  for (const tx of transactions) {
-    if (tx.type !== type) continue;
-    if (getMonthKeyFromDate(tx.date) !== monthKey) continue;
+  const sourceTxs = (type === 'expense' && ((accountId && accountId !== 'all') || (categoryId && categoryId !== 'all')))
+    ? filterExpensesForDashboard(transactions, accounts, { monthKey, accountId, categoryId })
+    : transactions.filter((tx) => tx.type === type && getMonthKeyFromDate(tx.date) === monthKey);
+
+  for (const tx of sourceTxs) {
     const amount = Math.round(Number(tx.amount) || 0);
     if (amount <= 0) continue;
     const key = tx.categoryId || (type === 'income' ? 'otros_ingresos' : 'otros_gastos');
@@ -114,15 +188,15 @@ export function calculateCategoryBreakdown(transactions = [], categories = [], m
   }
 
   const items = [];
-  for (const [categoryId, total] of totals.entries()) {
-    const cat = catMap.get(categoryId) || {
-      id: categoryId,
+  for (const [catKey, total] of totals.entries()) {
+    const cat = catMap.get(catKey) || {
+      id: catKey,
       name: type === 'income' ? 'Otros ingresos' : 'Otros gastos',
       color: '#64748B',
       icon: 'tag',
     };
     items.push({
-      categoryId,
+      categoryId: catKey,
       name: cat.name,
       color: cat.color,
       icon: cat.icon,
@@ -133,6 +207,58 @@ export function calculateCategoryBreakdown(transactions = [], categories = [], m
 
   items.sort((a, b) => b.total - a.total);
   return { items, grandTotal };
+}
+
+/**
+ * Monthly expense breakdown by payment method (account or credit card).
+ * Strictly excludes transfers and credit card bill payments to prevent double counting.
+ */
+export function calculatePaymentMethodBreakdown(
+  transactions = [],
+  accounts = [],
+  monthKey,
+  { accountId = 'all', categoryId = 'all' } = {}
+) {
+  const accMap = new Map(accounts.map((a) => [a.id, a]));
+  const totals = new Map();
+  let grandTotal = 0;
+  let totalCount = 0;
+
+  const filtered = filterExpensesForDashboard(transactions, accounts, { monthKey, accountId, categoryId });
+
+  for (const tx of filtered) {
+    const amount = Math.round(Number(tx.amount) || 0);
+    if (amount <= 0) continue;
+    const key = tx.accountId || 'efectivo';
+    const prev = totals.get(key) || { total: 0, count: 0 };
+    totals.set(key, { total: prev.total + amount, count: prev.count + 1 });
+    grandTotal += amount;
+    totalCount += 1;
+  }
+
+  const items = [];
+  for (const [accKey, entry] of totals.entries()) {
+    const acc = accMap.get(accKey) || {
+      id: accKey,
+      name: accKey,
+      color: '#64748B',
+      icon: 'wallet',
+      kind: 'asset',
+    };
+    items.push({
+      accountId: accKey,
+      name: acc.name,
+      color: acc.color || '#64748B',
+      icon: acc.icon || (acc.kind === 'credit' ? 'credit-card' : 'wallet'),
+      kind: acc.kind === 'credit' ? 'credit' : 'asset',
+      total: entry.total,
+      count: entry.count,
+      percent: grandTotal > 0 ? Math.round((entry.total / grandTotal) * 1000) / 10 : 0,
+    });
+  }
+
+  items.sort((a, b) => b.total - a.total);
+  return { items, grandTotal, totalCount };
 }
 
 /**

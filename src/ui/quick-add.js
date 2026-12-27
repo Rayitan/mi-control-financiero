@@ -15,6 +15,8 @@ import { escapeHtml, icon } from './icons.js';
 import { confirmDialog, openSheet } from './sheet.js';
 import { showToast } from './toast.js';
 
+const VOICE_QUICK_AMOUNTS = [2000, 5000, 10000, 15000, 20000, 50000, 100000];
+
 function getCategoriesForType(categories, type, includeId = null) {
   return categories.filter((c) => c.type === type && (!c.hidden || c.id === includeId));
 }
@@ -24,6 +26,69 @@ function getSelectableAccounts(accounts, includeIds = []) {
   return accounts.filter((a) => !a.hidden || keep.has(a.id));
 }
 
+function toCandidateChip(acc) {
+  return {
+    id: acc.id,
+    name: acc.name,
+    kind: acc.kind === 'credit' ? 'credit' : 'asset',
+    color: acc.color || '#64748B',
+  };
+}
+
+function refreshDraftTransferPrompts(draft, accounts) {
+  const visible = accounts.filter((a) => !a.hidden);
+  const visibleAssets = visible.filter((a) => a.kind !== 'credit');
+  const accountsById = new Map(accounts.map((a) => [a.id, a]));
+
+  draft.needsAmount = !draft.amount;
+  draft.needsAccount = !draft.accountId;
+  draft.needsToAccount = draft.type === 'transfer' && !draft.toAccountId;
+
+  if (draft.type === 'transfer') {
+    if (!draft.accountId) {
+      const dstAcc = accountsById.get(draft.toAccountId);
+      const isCardPay = dstAcc?.kind === 'credit';
+      const pool = (isCardPay && visibleAssets.length > 0 ? visibleAssets : visible)
+        .filter((a) => a.id !== draft.toAccountId);
+      draft.accountPromptReason = 'missing_source_account';
+      draft.accountPromptTarget = 'accountId';
+      draft.accountPromptMessage = dstAcc
+        ? `¿Desde qué cuenta ${isCardPay ? 'pagaste' : 'transferiste a'} ${dstAcc.name}?`
+        : '¿Desde qué cuenta salió el dinero?';
+      draft.accountCandidates = pool.map(toCandidateChip);
+      return;
+    }
+    if (!draft.toAccountId) {
+      const srcAcc = accountsById.get(draft.accountId);
+      draft.accountPromptReason = 'missing_destination_account';
+      draft.accountPromptTarget = 'toAccountId';
+      draft.accountPromptMessage = srcAcc
+        ? `¿A qué cuenta o tarjeta transferiste desde ${srcAcc.name}?`
+        : '¿Hacia qué cuenta va la transferencia?';
+      draft.accountCandidates = visible.filter((a) => a.id !== draft.accountId).map(toCandidateChip);
+      return;
+    }
+  } else if (!draft.accountId) {
+    const pool = draft.type === 'income' && visibleAssets.length > 0 ? visibleAssets : visible;
+    draft.accountPromptReason = 'missing_account';
+    draft.accountPromptTarget = 'accountId';
+    draft.accountPromptMessage = draft.type === 'income'
+      ? '¿En qué cuenta recibiste este ingreso?'
+      : '¿Con qué cuenta o tarjeta pagaste?';
+    draft.accountCandidates = pool.map(toCandidateChip);
+    return;
+  }
+
+  draft.accountPromptReason = null;
+  draft.accountPromptTarget = null;
+  draft.accountPromptMessage = null;
+  draft.accountCandidates = [];
+  draft.accountWarning = null;
+  draft.unknownAccountName = null;
+  draft.unknownAccountReason = null;
+  draft.unknownAccountId = null;
+}
+
 /**
  * Open the Quick Add / Edit / Duplicate / Voice Smart-Text sheet.
  */
@@ -31,13 +96,15 @@ export function openQuickAddSheet({
   mode = 'manual', // 'manual' | 'voice'
   editingTx = null,
   duplicateFromTx = null,
+  preset = null, // { type, amount, accountId, toAccountId, categoryId, note }
 } = {}) {
   const st = getState();
   const isEditing = Boolean(editingTx);
-  const baseTx = editingTx || duplicateFromTx || null;
+  const baseTx = editingTx || duplicateFromTx || preset || null;
   const submissionToken = createSubmissionToken();
   const visibleAccountsInit = st.accounts.filter((a) => !a.hidden);
-  const fallbackAccId = visibleAccountsInit[0]?.id || st.accounts[0]?.id || 'efectivo';
+  const visibleAssetsInit = visibleAccountsInit.filter((a) => a.kind !== 'credit');
+  const fallbackAccId = visibleAssetsInit[0]?.id || visibleAccountsInit[0]?.id || st.accounts[0]?.id || 'efectivo';
 
   let activeMode = isEditing ? 'manual' : mode;
   let txType = baseTx?.type || 'expense';
@@ -51,7 +118,7 @@ export function openQuickAddSheet({
   let selectedCategoryId = baseTx?.categoryId
     || (txType === 'income' ? st.settings.lastUsedIncomeCategoryId : st.settings.lastUsedExpenseCategoryId)
     || (txType === 'income' ? 'salario' : 'alimentacion');
-  let amountValue = baseTx?.amount ? String(Math.round(baseTx.amount)) : '';
+  let amountValue = baseTx?.amount ? String(Math.round(Number(baseTx.amount))) : '';
   let txDate = editingTx?.date || getTodayColombia();
   let noteValue = baseTx?.note || '';
   let isSaving = false;
@@ -69,7 +136,9 @@ export function openQuickAddSheet({
     ? 'Editar movimiento'
     : duplicateFromTx
       ? 'Duplicar movimiento'
-      : 'Agregar movimiento';
+      : preset?.type === 'transfer' && st.accounts.find((a) => a.id === preset.toAccountId)?.kind === 'credit'
+        ? 'Pagar tarjeta'
+        : 'Agregar movimiento';
 
   const sheet = openSheet({
     id: 'quick-add-sheet',
@@ -121,12 +190,20 @@ export function openQuickAddSheet({
       `).join('');
 
       const accountOptions = selectableAccounts.map((a) => `
-        <option value="${escapeHtml(a.id)}" ${selectedAccountId === a.id ? 'selected' : ''}>${escapeHtml(a.name)}${a.hidden ? ' (oculta)' : ''}</option>
+        <option value="${escapeHtml(a.id)}" ${selectedAccountId === a.id ? 'selected' : ''}>${escapeHtml(a.name)}${a.kind === 'credit' ? ' (TC)' : ''}${a.hidden ? ' (oculta)' : ''}</option>
       `).join('');
 
       const toAccountOptions = selectableAccounts.map((a) => `
-        <option value="${escapeHtml(a.id)}" ${selectedToAccountId === a.id ? 'selected' : ''}>${escapeHtml(a.name)}${a.hidden ? ' (oculta)' : ''}</option>
+        <option value="${escapeHtml(a.id)}" ${selectedToAccountId === a.id ? 'selected' : ''}>${escapeHtml(a.name)}${a.kind === 'credit' ? ' (TC)' : ''}${a.hidden ? ' (oculta)' : ''}</option>
       `).join('');
+
+      const srcAcc = accounts.find((a) => a.id === selectedAccountId);
+      const dstAcc = accounts.find((a) => a.id === selectedToAccountId);
+      const creditHintText = txType === 'expense' && srcAcc?.kind === 'credit'
+        ? 'Compra con tarjeta: cuenta como gasto y sube la deuda.'
+        : txType === 'transfer' && dstAcc?.kind === 'credit'
+          ? 'Pago de tarjeta: baja la deuda sin duplicar gastos.'
+          : '';
 
       const categoryMarkup = txType === 'transfer' ? '' : `
         <div class="field">
@@ -174,14 +251,14 @@ export function openQuickAddSheet({
 
           ${categoryMarkup}
 
-          <div class="${txType === 'transfer' ? 'field-row-2' : 'field-row-2'}">
+          <div class="field-row-2">
             <div class="field">
-              <label class="field-label" for="qa-account">${txType === 'transfer' ? 'Desde cuenta' : 'Cuenta'}</label>
+              <label class="field-label" for="qa-account">${txType === 'transfer' ? 'Desde cuenta' : 'Cuenta / medio'}</label>
               <select id="qa-account">${accountOptions}</select>
             </div>
             ${txType === 'transfer' ? `
               <div class="field">
-                <label class="field-label" for="qa-to-account">Hacia cuenta</label>
+                <label class="field-label" for="qa-to-account">Hacia cuenta / tarjeta</label>
                 <select id="qa-to-account">${toAccountOptions}</select>
               </div>
             ` : `
@@ -191,6 +268,13 @@ export function openQuickAddSheet({
               </div>
             `}
           </div>
+
+          ${creditHintText ? `
+            <div class="inline-hint-pill" id="qa-credit-hint">
+              ${icon('credit-card', { size: 15 })}
+              <span>${escapeHtml(creditHintText)}</span>
+            </div>
+          ` : ''}
 
           ${txType === 'transfer' ? `
             <div class="field">
@@ -251,13 +335,13 @@ export function openQuickAddSheet({
           </button>
           <p class="voice-status-text" id="voice-status">${escapeHtml(voiceStatus)}</p>
           <p class="voice-examples">
-            Ej: "gasté 15 mil en almuerzo con Nequi", "ayer pagué 8 lucas de bus", "me entraron 2 millones" o varios en una sola frase.
+            Ej: "pagué 30 mil con la Nu", "compré mercado por 120 mil con la tarjeta Bancolombia", "pagué la tarjeta Nu con 200 mil desde Nequi" o "me transfirieron 500 mil a Bancolombia".
           </p>
         </div>
 
         <div class="field mt-3">
           <label class="field-label" for="voice-text-input">Frase o dictado del teclado</label>
-          <textarea id="voice-text-input" placeholder="Ej: gasté 15 mil en almuerzo con Nequi y ayer pagué 8 lucas de bus">${escapeHtml(voiceText)}</textarea>
+          <textarea id="voice-text-input" placeholder="Ej: compré mercado por 120 mil con la tarjeta Bancolombia">${escapeHtml(voiceText)}</textarea>
           <button type="button" class="btn btn-soft btn-block" id="voice-parse-btn">
             ${icon('sparkles', { size: 18 })}
             <span>Interpretar frase</span>
@@ -282,37 +366,70 @@ export function openQuickAddSheet({
     const catOptions = cats.map((c) => `
       <option value="${escapeHtml(c.id)}" ${item.categoryId === c.id ? 'selected' : ''}>${escapeHtml(c.name)}${c.hidden ? ' (oculta)' : ''}</option>
     `).join('');
-    const acctOptions = selectableAccounts.map((a) => `
-      <option value="${escapeHtml(a.id)}" ${item.accountId === a.id ? 'selected' : ''}>${escapeHtml(a.name)}${a.hidden ? ' (oculta)' : ''}</option>
+
+    const acctPlaceholder = !item.accountId
+      ? `<option value="" selected disabled>Elegir...</option>`
+      : '';
+    const acctOptions = acctPlaceholder + selectableAccounts.map((a) => `
+      <option value="${escapeHtml(a.id)}" ${item.accountId === a.id ? 'selected' : ''}>${escapeHtml(a.name)}${a.kind === 'credit' ? ' (TC)' : ''}${a.hidden ? ' (oculta)' : ''}</option>
     `).join('');
-    const toAcctOptions = selectableAccounts.map((a) => `
-      <option value="${escapeHtml(a.id)}" ${item.toAccountId === a.id ? 'selected' : ''}>${escapeHtml(a.name)}${a.hidden ? ' (oculta)' : ''}</option>
+
+    const toAcctPlaceholder = !item.toAccountId
+      ? `<option value="" selected disabled>Elegir...</option>`
+      : '';
+    const toAcctOptions = toAcctPlaceholder + selectableAccounts.map((a) => `
+      <option value="${escapeHtml(a.id)}" ${item.toAccountId === a.id ? 'selected' : ''}>${escapeHtml(a.name)}${a.kind === 'credit' ? ' (TC)' : ''}${a.hidden ? ' (oculta)' : ''}</option>
     `).join('');
 
     const learnedBadge = item.learnedMatch
       ? `<span class="badge badge-brand">Aprendido</span>`
-      : item.amount === null
-        ? `<span class="badge badge-danger">Falta monto</span>`
-        : '';
-
-    const reviewAccountBadge = item.accountWarning
-      ? `<span class="badge badge-warning">Revisar cuenta</span>`
+      : '';
+    const amountBadge = !item.amount
+      ? `<span class="badge badge-danger">Falta monto</span>`
+      : '';
+    const accountBadge = item.accountPromptReason
+      ? `<span class="badge badge-warning">${item.accountPromptReason === 'ambiguous_card' || item.accountPromptReason === 'ambiguous_account' ? 'Confirmar cuenta' : 'Falta cuenta'}</span>`
       : '';
 
-    const accountWarningBanner = item.accountWarning ? `
-      <div class="alert-banner is-warning" data-account-warning="${idx}" style="padding:10px 11px;">
-        <div class="alert-content">
-          <span class="alert-icon">${icon('alert', { size: 16 })}</span>
-          <div>
-            <p class="alert-sub" style="margin-top:0;font-weight:600;">${escapeHtml(item.accountWarning)}</p>
-            <div class="inline-warning-actions">
-              ${item.unknownAccountReason === 'missing' && item.unknownAccountName ? `
-                <button type="button" class="alert-btn" data-create-unknown-account="${idx}">Crear cuenta "${escapeHtml(item.unknownAccountName)}"</button>
-              ` : item.unknownAccountReason === 'hidden' && item.unknownAccountId ? `
-                <button type="button" class="alert-btn" data-show-hidden-account="${idx}">Mostrar cuenta</button>
-              ` : ''}
-            </div>
-          </div>
+    const amountPromptMarkup = !item.amount ? `
+      <div class="prompt-box is-danger" data-amount-prompt="${idx}">
+        <div class="prompt-title">
+          ${icon('alert', { size: 15 })}
+          <span>Falta el monto. Toca un valor o escríbelo abajo:</span>
+        </div>
+        <div class="prompt-chips-grid">
+          ${VOICE_QUICK_AMOUNTS.map((amt) => `
+            <button type="button" class="prompt-choice-btn amount" data-pick-draft-amount="${amt}" data-idx="${idx}">
+              ${escapeHtml(formatCOP(amt))}
+            </button>
+          `).join('')}
+          <button type="button" class="prompt-choice-btn" data-focus-draft-amount="${idx}">Otro</button>
+        </div>
+      </div>
+    ` : '';
+
+    const isWarningReason = item.accountPromptReason === 'unknown_account' || item.accountPromptReason === 'hidden_account';
+    const candidates = Array.isArray(item.accountCandidates) ? item.accountCandidates : [];
+    const targetField = item.accountPromptTarget || 'accountId';
+    const accountPromptMarkup = item.accountPromptReason ? `
+      <div class="prompt-box" data-account-prompt="${idx}" ${isWarningReason ? `data-account-warning="${idx}"` : ''}>
+        <div class="prompt-title">
+          ${icon('alert', { size: 15 })}
+          <span>${escapeHtml(item.accountPromptMessage || 'Selecciona la cuenta antes de guardar.')}</span>
+        </div>
+        <div class="prompt-chips-grid">
+          ${item.unknownAccountReason === 'missing' && item.unknownAccountName ? `
+            <button type="button" class="prompt-choice-btn is-primary-action" data-create-unknown-account="${idx}">Crear "${escapeHtml(item.unknownAccountName)}"</button>
+          ` : item.unknownAccountReason === 'hidden' && item.unknownAccountId ? `
+            <button type="button" class="prompt-choice-btn is-primary-action" data-show-hidden-account="${idx}">Mostrar "${escapeHtml(item.unknownAccountName)}"</button>
+          ` : ''}
+          ${candidates.map((cand) => `
+            <button type="button" class="prompt-choice-btn" data-pick-draft-account="${escapeHtml(cand.id)}" data-target="${escapeHtml(targetField)}" data-idx="${idx}">
+              <span class="prompt-dot" style="background:${escapeHtml(cand.color || '#64748B')}"></span>
+              <span>${escapeHtml(cand.name)}</span>
+              ${cand.kind === 'credit' ? '<span class="prompt-tc-tag">TC</span>' : ''}
+            </button>
+          `).join('')}
         </div>
       </div>
     ` : '';
@@ -323,14 +440,16 @@ export function openQuickAddSheet({
           <div style="display:flex;align-items:center;gap:6px;min-width:0;flex-wrap:wrap;">
             <span class="badge ${item.type === 'income' ? 'badge-ok' : item.type === 'transfer' ? 'badge-info' : 'badge-danger'}">${escapeHtml(typeLabel)}</span>
             ${learnedBadge}
-            ${reviewAccountBadge}
+            ${amountBadge}
+            ${accountBadge}
           </div>
           <button type="button" class="card-link" data-remove-draft="${idx}" aria-label="Quitar movimiento">
             ${icon('trash', { size: 16 })}
           </button>
         </div>
         <p class="preview-source">"${escapeHtml(item.sourceClause)}"</p>
-        ${accountWarningBanner}
+        ${amountPromptMarkup}
+        ${accountPromptMarkup}
         <div class="field-row-2">
           <div class="field">
             <label class="field-label">Tipo</label>
@@ -361,7 +480,7 @@ export function openQuickAddSheet({
               <select data-draft-field="categoryId" data-idx="${idx}">${catOptions}</select>
             </div>
             <div class="field">
-              <label class="field-label">Cuenta</label>
+              <label class="field-label">Cuenta / medio</label>
               <select data-draft-field="accountId" data-idx="${idx}">${acctOptions}</select>
             </div>
           `}
@@ -413,14 +532,21 @@ export function openQuickAddSheet({
 
     noteInput?.addEventListener('input', () => { noteValue = noteInput.value; });
     dateInput?.addEventListener('change', () => { txDate = dateInput.value; });
-    accountSelect?.addEventListener('change', () => { selectedAccountId = accountSelect.value; });
-    toAccountSelect?.addEventListener('change', () => { selectedToAccountId = toAccountSelect.value; });
+    accountSelect?.addEventListener('change', () => {
+      selectedAccountId = accountSelect.value;
+      render();
+    });
+    toAccountSelect?.addEventListener('change', () => {
+      selectedToAccountId = toAccountSelect.value;
+      render();
+    });
 
     sheet.bodyEl.querySelectorAll('[data-type-pick]').forEach((btn) => {
       btn.addEventListener('click', () => {
         txType = btn.getAttribute('data-type-pick');
         if (txType === 'transfer' && selectedToAccountId === selectedAccountId) {
-          selectedToAccountId = selectedAccountId === 'banco' ? 'nequi' : 'banco';
+          const vis = getState().accounts.filter((a) => !a.hidden);
+          selectedToAccountId = vis.find((a) => a.id !== selectedAccountId)?.id || selectedAccountId;
         }
         render();
       });
@@ -518,7 +644,6 @@ export function openQuickAddSheet({
   function runParse() {
     const currentState = getState();
     const res = parseUtterance(voiceText, {
-      defaultAccountId: currentState.settings.lastUsedAccountId || currentState.settings.defaultAccountId || 'efectivo',
       learnedRules: currentState.learnedRules,
       categories: currentState.categories,
       accounts: currentState.accounts,
@@ -595,20 +720,61 @@ export function openQuickAddSheet({
       runParse();
     });
 
+    // Quick amount buttons for missing amount clarification
+    sheet.bodyEl.querySelectorAll('[data-pick-draft-amount]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const idx = Number(btn.getAttribute('data-idx'));
+        const amt = Number(btn.getAttribute('data-pick-draft-amount'));
+        const draft = parsedDrafts[idx];
+        if (!draft || !amt) return;
+        draft.amount = amt;
+        draft.needsAmount = false;
+        render();
+      });
+    });
+
+    sheet.bodyEl.querySelectorAll('[data-focus-draft-amount]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const idx = Number(btn.getAttribute('data-focus-draft-amount'));
+        sheet.bodyEl.querySelector(`[data-draft-field="amount"][data-idx="${idx}"]`)?.focus();
+      });
+    });
+
+    // 1-tap account/card clarification buttons
+    sheet.bodyEl.querySelectorAll('[data-pick-draft-account]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const idx = Number(btn.getAttribute('data-idx'));
+        const target = btn.getAttribute('data-target') || 'accountId';
+        const accId = btn.getAttribute('data-pick-draft-account');
+        const draft = parsedDrafts[idx];
+        if (!draft || !accId) return;
+        draft[target] = accId;
+        refreshDraftTransferPrompts(draft, getState().accounts);
+        render();
+      });
+    });
+
     sheet.bodyEl.querySelectorAll('[data-create-unknown-account]').forEach((btn) => {
       btn.addEventListener('click', async () => {
         const idx = Number(btn.getAttribute('data-create-unknown-account'));
         const draft = parsedDrafts[idx];
         if (!draft || !draft.unknownAccountName) return;
         const targetName = draft.unknownAccountName;
-        const res = await createAccount({ name: targetName, color: '#0891B2', icon: 'wallet', initialBalance: 0 });
+        const isCreditName = /\btarjeta\b|\bcr[eé]dito\b/i.test(targetName);
+        const res = await createAccount({
+          name: targetName,
+          kind: isCreditName ? 'credit' : 'asset',
+          color: isCreditName ? '#D97706' : '#0891B2',
+          icon: isCreditName ? 'credit-card' : 'wallet',
+          initialBalance: 0,
+        });
         if (res.status === 'saved') {
+          const allAccs = getState().accounts;
           for (const d of parsedDrafts) {
             if (d.unknownAccountReason === 'missing' && d.unknownAccountName?.toLowerCase() === targetName.toLowerCase()) {
-              d.accountId = res.account.id;
-              d.accountWarning = null;
-              d.unknownAccountName = null;
-              d.unknownAccountReason = null;
+              const target = d.accountPromptTarget || 'accountId';
+              d[target] = res.account.id;
+              refreshDraftTransferPrompts(d, allAccs);
             }
           }
           showToast(`Cuenta "${res.account.name}" creada`, { type: 'success' });
@@ -627,13 +793,12 @@ export function openQuickAddSheet({
         const targetId = draft.unknownAccountId;
         const res = await toggleAccountHidden(targetId);
         if (res.status === 'saved') {
+          const allAccs = getState().accounts;
           for (const d of parsedDrafts) {
             if (d.unknownAccountReason === 'hidden' && d.unknownAccountId === targetId) {
-              d.accountId = targetId;
-              d.accountWarning = null;
-              d.unknownAccountName = null;
-              d.unknownAccountReason = null;
-              d.unknownAccountId = null;
+              const target = d.accountPromptTarget || 'accountId';
+              d[target] = targetId;
+              refreshDraftTransferPrompts(d, allAccs);
             }
           }
           showToast(`Cuenta "${res.account.name}" visible otra vez`, { type: 'success' });
@@ -660,28 +825,26 @@ export function openQuickAddSheet({
         if (key === 'amount') {
           const digits = field.value.replace(/\D+/g, '');
           draft.amount = digits ? Number(digits) : null;
+          draft.needsAmount = !draft.amount;
           field.value = formatInputDigitsCOP(digits);
+          const promptEl = sheet.bodyEl.querySelector(`[data-amount-prompt="${idx}"]`);
+          if (draft.amount && promptEl) render();
         } else if (key === 'type') {
           draft.type = field.value;
           if (draft.type === 'transfer') {
             draft.categoryId = TRANSFER_CATEGORY_ID;
-            const vis = getState().accounts.filter((a) => !a.hidden);
-            draft.toAccountId = vis.find((a) => a.id !== draft.accountId)?.id || draft.accountId;
+            if (draft.toAccountId === draft.accountId) draft.toAccountId = null;
           } else {
             const cats = getCategoriesForType(getState().categories, draft.type);
             draft.categoryId = cats[0]?.id || (draft.type === 'income' ? 'otros_ingresos' : 'otros_gastos');
             draft.toAccountId = null;
           }
+          refreshDraftTransferPrompts(draft, getState().accounts);
           render();
-        } else if (key === 'accountId') {
-          draft.accountId = field.value;
-          if (draft.accountWarning) {
-            draft.accountWarning = null;
-            draft.unknownAccountName = null;
-            draft.unknownAccountReason = null;
-            draft.unknownAccountId = null;
-            render();
-          }
+        } else if (key === 'accountId' || key === 'toAccountId') {
+          draft[key] = field.value || null;
+          refreshDraftTransferPrompts(draft, getState().accounts);
+          render();
         } else {
           draft[key] = field.value;
         }
@@ -690,9 +853,21 @@ export function openQuickAddSheet({
 
     saveBatchBtn?.addEventListener('click', async () => {
       if (isSaving) return;
+      if (saveErrorEl) saveErrorEl.hidden = true;
+
+      const hasIncomplete = parsedDrafts.some(
+        (d) => !d.amount || !d.accountId || (d.type === 'transfer' && (!d.toAccountId || d.toAccountId === d.accountId))
+      );
+      if (hasIncomplete) {
+        if (saveErrorEl) {
+          saveErrorEl.textContent = 'Responde las preguntas pendientes (monto, cuenta o tarjeta) antes de guardar.';
+          saveErrorEl.hidden = false;
+        }
+        return;
+      }
+
       isSaving = true;
       saveBatchBtn.disabled = true;
-      if (saveErrorEl) saveErrorEl.hidden = true;
 
       const learnedCorrections = parsedDrafts
         .filter((d) => d.type !== 'transfer' && d.categoryId && d.categoryId !== d.originalCategoryId)

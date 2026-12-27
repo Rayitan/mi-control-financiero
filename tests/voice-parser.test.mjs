@@ -5,280 +5,293 @@ import { DEFAULT_ACCOUNTS, DEFAULT_CATEGORIES } from '../src/core/constants.js';
 import { buildLearnedRules } from '../src/core/learning.js';
 import { parseMoneyAmount, parseUtterance } from '../src/core/voice-parser.js';
 
-// Fixed Colombia moment: Saturday 2026-12-26 21:30:00 COT == 2026-12-27T02:30:00Z!
-// Crucially, UTC is already Sunday Dec 27, while Colombia is still Saturday Dec 26.
+// Fixed Colombia moment: Saturday 2026-12-26 21:30:00 COT == 2026-12-27T02:30:00Z
 const FIXED_NOW = new Date('2026-12-27T02:30:00Z');
 
-describe('voice-parser user examples', () => {
-  it('parses "gasté 15 mil en almuerzo con Nequi"', () => {
-    const res = parseUtterance('gasté 15 mil en almuerzo con Nequi', { now: FIXED_NOW });
+describe('voice-parser v1.2 required user examples', () => {
+  it('parses "pagué 30 mil con la Nu" as credit card expense on Tarjeta Nu', () => {
+    const res = parseUtterance('pagué 30 mil con la Nu', { now: FIXED_NOW, accounts: DEFAULT_ACCOUNTS });
     assert.equal(res.items.length, 1);
     const tx = res.items[0];
     assert.equal(tx.type, 'expense');
-    assert.equal(tx.amount, 15000);
-    assert.equal(tx.categoryId, 'alimentacion');
+    assert.equal(tx.amount, 30000);
+    assert.equal(tx.accountId, 'tc_nu');
+    assert.equal(tx.needsAccount, false);
+    assert.equal(tx.accountPromptReason, null);
+  });
+
+  it('parses "compré mercado por 120 mil con la tarjeta Bancolombia"', () => {
+    const res = parseUtterance('compré mercado por 120 mil con la tarjeta Bancolombia', { now: FIXED_NOW, accounts: DEFAULT_ACCOUNTS });
+    assert.equal(res.items.length, 1);
+    const tx = res.items[0];
+    assert.equal(tx.type, 'expense');
+    assert.equal(tx.amount, 120000);
+    assert.equal(tx.categoryId, 'mercado');
+    assert.equal(tx.accountId, 'tc_bancolombia');
+    assert.equal(tx.note, 'Mercado');
+    assert.equal(tx.accountPromptReason, null);
+  });
+
+  it('parses "pagué la tarjeta Nu con 200 mil desde Nequi" as card payment transfer', () => {
+    const res = parseUtterance('pagué la tarjeta Nu con 200 mil desde Nequi', { now: FIXED_NOW, accounts: DEFAULT_ACCOUNTS });
+    assert.equal(res.items.length, 1);
+    const tx = res.items[0];
+    assert.equal(tx.type, 'transfer');
+    assert.equal(tx.amount, 200000);
     assert.equal(tx.accountId, 'nequi');
-    assert.equal(tx.note, 'Almuerzo');
-    assert.equal(tx.date, '2026-12-26'); // Colombia date, NOT UTC Dec 27
+    assert.equal(tx.toAccountId, 'tc_nu');
+    assert.equal(tx.needsAccount, false);
+    assert.equal(tx.needsToAccount, false);
+    assert.equal(tx.note, 'Pago Tarjeta Nu');
   });
 
-  it('parses "ayer pagué 8 lucas de bus"', () => {
-    const res = parseUtterance('ayer pagué 8 lucas de bus', { now: FIXED_NOW });
-    assert.equal(res.items.length, 1);
-    const tx = res.items[0];
-    assert.equal(tx.type, 'expense');
-    assert.equal(tx.amount, 8000);
-    assert.equal(tx.categoryId, 'transporte');
-    assert.equal(tx.note, 'Bus');
-    assert.equal(tx.date, '2026-12-25');
-  });
-
-  it('parses "me entraron 2 millones"', () => {
-    const res = parseUtterance('me entraron 2 millones', { now: FIXED_NOW });
+  it('parses "me transfirieron 500 mil a Bancolombia" as income to Bancolombia (ahorros)', () => {
+    const res = parseUtterance('me transfirieron 500 mil a Bancolombia', { now: FIXED_NOW, accounts: DEFAULT_ACCOUNTS });
     assert.equal(res.items.length, 1);
     const tx = res.items[0];
     assert.equal(tx.type, 'income');
-    assert.equal(tx.amount, 2000000);
-    assert.equal(tx.date, '2026-12-26');
+    assert.equal(tx.amount, 500000);
+    assert.equal(tx.accountId, 'banco');
+    assert.equal(tx.needsAccount, false);
+    assert.equal(tx.accountPromptReason, null);
+  });
+
+  it('parses "mil quinientos" -> 1500 and "mil doscientos en bus" -> 1200 WITHOUT assuming Efectivo', () => {
+    const r1 = parseUtterance('mil quinientos', { now: FIXED_NOW, accounts: DEFAULT_ACCOUNTS });
+    assert.equal(r1.items[0].amount, 1500);
+    assert.equal(r1.items[0].accountId, null);
+    assert.equal(r1.items[0].needsAccount, true);
+    assert.equal(r1.items[0].accountPromptReason, 'missing_account');
+
+    const r2 = parseUtterance('mil doscientos en bus', { now: FIXED_NOW, accounts: DEFAULT_ACCOUNTS });
+    assert.equal(r2.items[0].amount, 1200);
+    assert.equal(r2.items[0].categoryId, 'transporte');
+    assert.equal(r2.items[0].accountId, null);
+    assert.equal(r2.items[0].note, 'Bus');
   });
 });
 
-describe('voice-parser multi-expense phrases & propagation', () => {
-  it('splits "gasté 15 mil en almuerzo y 8 lucas de bus con Nequi"', () => {
-    const res = parseUtterance('gasté 15 mil en almuerzo y 8 lucas de bus con Nequi', { now: FIXED_NOW });
-    assert.equal(res.items.length, 2);
-    assert.equal(res.items[0].amount, 15000);
-    assert.equal(res.items[0].categoryId, 'alimentacion');
-    assert.equal(res.items[1].amount, 8000);
-    assert.equal(res.items[1].categoryId, 'transporte');
-    assert.equal(res.items[1].accountId, 'nequi');
-  });
-
-  it('splits comma + y list and propagates antier date', () => {
-    const res = parseUtterance('antier compré café 6000, pasaje 3200 y almuerzo 18 mil en efectivo', { now: FIXED_NOW });
-    assert.equal(res.items.length, 3);
-    assert.deepEqual(res.items.map((x) => x.amount), [6000, 3200, 18000]);
-    assert.deepEqual(res.items.map((x) => x.date), ['2026-12-24', '2026-12-24', '2026-12-24']);
-    assert.equal(res.items[0].categoryId, 'alimentacion');
-    assert.equal(res.items[1].categoryId, 'transporte');
-    assert.equal(res.items[2].accountId, 'efectivo');
-  });
-
-  it('does NOT split compound Spanish number "treinta y cinco mil"', () => {
-    const res = parseUtterance('treinta y cinco mil en rappi y quince mil en taxi', { now: FIXED_NOW });
-    assert.equal(res.items.length, 2);
-    assert.equal(res.items[0].amount, 35000);
-    assert.equal(res.items[0].categoryId, 'alimentacion');
-    assert.equal(res.items[1].amount, 15000);
-    assert.equal(res.items[1].categoryId, 'transporte');
-  });
-
-  it('handles mixed expenses and income in one sentence', () => {
-    const res = parseUtterance(
-      'ayer pagué 50 mil de mercado con banco, luego 12 mil en Uber con Nequi y me entraron 200 mil de freelance',
-      { now: FIXED_NOW }
-    );
-    assert.equal(res.items.length, 3);
-    assert.equal(res.items[0].type, 'expense');
-    assert.equal(res.items[0].amount, 50000);
-    assert.equal(res.items[0].categoryId, 'mercado');
-    assert.equal(res.items[0].accountId, 'banco');
-    assert.equal(res.items[0].date, '2026-12-25');
-
-    assert.equal(res.items[1].type, 'expense');
-    assert.equal(res.items[1].amount, 12000);
-    assert.equal(res.items[1].categoryId, 'transporte');
-    assert.equal(res.items[1].accountId, 'nequi');
-    assert.equal(res.items[1].date, '2026-12-25');
-
-    assert.equal(res.items[2].type, 'income');
-    assert.equal(res.items[2].amount, 200000);
-    assert.equal(res.items[2].categoryId, 'freelance');
-  });
-});
-
-describe('Colombian slang & money formats', () => {
+describe('60 Colombian test phrases suite (slang, credit cards, transfers, ambiguities, dates)', () => {
   const cases = [
-    ['8 lucas', 8000],
-    ['media luca', 500],
-    ['2 palos', 2000000],
-    ['medio palo', 500000],
-    ['millón y medio', 1500000],
-    ['1.5 millones', 1500000],
-    ['12,5 mil', 12500],
-    ['15k', 15000],
-    ['$18.500', 18500],
-    ['2.500.000', 2500000],
-    ['dos millones quinientos mil', 2500000],
-    ['tres mil quinientos', 3500],
-    ['3 mil 500', 3500],
+    // Credit cards: purchases & payments
+    { q: 'pagué 30 mil con la Nu', type: 'expense', amount: 30000, accountId: 'tc_nu' },
+    { q: 'compré mercado por 120 mil con la tarjeta Bancolombia', type: 'expense', amount: 120000, categoryId: 'mercado', accountId: 'tc_bancolombia' },
+    { q: 'pagué la tarjeta Nu con 200 mil desde Nequi', type: 'transfer', amount: 200000, accountId: 'nequi', toAccountId: 'tc_nu' },
+    { q: 'me transfirieron 500 mil a Bancolombia', type: 'income', amount: 500000, accountId: 'banco' },
+    { q: 'compré tenis por 250 mil con mi tarjeta de crédito Bancolombia', type: 'expense', amount: 250000, categoryId: 'ropa', accountId: 'tc_bancolombia' },
+    { q: 'pagué 45 mil de Netflix con la morada', type: 'expense', amount: 45000, categoryId: 'servicios', accountId: 'tc_nu' },
+    { q: 'pagué la tarjeta Bancolombia con 350 mil desde Bancolombia', type: 'transfer', amount: 350000, accountId: 'banco', toAccountId: 'tc_bancolombia' },
+    { q: 'aboné 150 mil a la tarjeta Nu desde Bancolombia', type: 'transfer', amount: 150000, accountId: 'banco', toAccountId: 'tc_nu' },
+    { q: 'pagué 200 mil de la tarjeta Nu desde Nequi', type: 'transfer', amount: 200000, accountId: 'nequi', toAccountId: 'tc_nu' },
+    { q: 'pagué la tarjeta Bancolombia por 300 mil', type: 'transfer', amount: 300000, accountId: null, toAccountId: 'tc_bancolombia', prompt: 'missing_source_account' },
+    { q: 'pagué la cuota de la tarjeta Nu desde mi cuenta Nu', type: 'transfer', amount: null, accountId: 'nu_cuenta', toAccountId: 'tc_nu', needsAmount: true },
+    { q: 'saldé 80 mil de la tarjeta Bancolombia desde Nequi', type: 'transfer', amount: 80000, accountId: 'nequi', toAccountId: 'tc_bancolombia' },
+    { q: 'pagué 50 mil de almuerzo con tarjeta', type: 'expense', amount: 50000, categoryId: 'alimentacion', accountId: null, prompt: 'ambiguous_card' },
+    { q: 'compré chaqueta de 180 mil con la tarjeta de crédito', type: 'expense', amount: 180000, categoryId: 'ropa', accountId: null, prompt: 'ambiguous_card' },
+    { q: 'pagué la tarjeta con 200 mil desde Nequi', type: 'transfer', amount: 200000, accountId: 'nequi', toAccountId: null, prompt: 'ambiguous_card' },
+    { q: 'compré mercado a cuotas por 300 mil', type: 'expense', amount: 300000, categoryId: 'mercado', accountId: null, prompt: 'ambiguous_card' },
+    { q: 'pagué 45 mil con débito Bancolombia', type: 'expense', amount: 45000, accountId: 'banco' },
+    { q: 'compré café 7 mil con la tarjeta débito de Bancolombia', type: 'expense', amount: 7000, categoryId: 'alimentacion', accountId: 'banco' },
+    { q: 'pagué 30 mil con Nu', type: 'expense', amount: 30000, accountId: null, prompt: 'ambiguous_account' },
+    { q: 'compré empanadas 6 mil con cuenta Nu', type: 'expense', amount: 6000, categoryId: 'alimentacion', accountId: 'nu_cuenta' },
+    { q: 'pagué 50 mil de mercado con la tarjeta Nu', type: 'expense', amount: 50000, categoryId: 'mercado', accountId: 'tc_nu' },
+
+    // Transfers & withdrawals & deposits
+    { q: 'transferí 300 mil de Bancolombia a Nequi', type: 'transfer', amount: 300000, accountId: 'banco', toAccountId: 'nequi' },
+    { q: 'pasé 80 mil a Nequi desde Bancolombia', type: 'transfer', amount: 80000, accountId: 'banco', toAccountId: 'nequi' },
+    { q: 'transferí 100 mil de Bancolombia a mi cuenta Nu', type: 'transfer', amount: 100000, accountId: 'banco', toAccountId: 'nu_cuenta' },
+    { q: 'transferí 75 mil de Nu cuenta a Nequi', type: 'transfer', amount: 75000, accountId: 'nu_cuenta', toAccountId: 'nequi' },
+    { q: 'saqué 100 lucas de Bancolombia', type: 'transfer', amount: 100000, accountId: 'banco', toAccountId: 'efectivo' },
+    { q: 'retiré 200 mil de Nequi', type: 'transfer', amount: 200000, accountId: 'nequi', toAccountId: 'efectivo' },
+    { q: 'metí 50 mil a Nequi', type: 'transfer', amount: 50000, accountId: 'efectivo', toAccountId: 'nequi' },
+    { q: 'transferí 90 mil desde Nequi', type: 'transfer', amount: 90000, accountId: 'nequi', toAccountId: null, prompt: 'missing_destination_account' },
+    { q: 'consigné 400 mil a Bancolombia', type: 'transfer', amount: 400000, accountId: null, toAccountId: 'banco', prompt: 'missing_source_account' },
+
+    // Incomes
+    { q: 'me entraron 2 millones a Bancolombia', type: 'income', amount: 2000000, accountId: 'banco' },
+    { q: 'me pagaron la quincena de millón quinientos en Bancolombia', type: 'income', amount: 1500000, categoryId: 'salario', accountId: 'banco' },
+    { q: 'recibí 350 mil de freelance en Nequi', type: 'income', amount: 350000, categoryId: 'freelance', accountId: 'nequi' },
+    { q: 'vendí unas cosas por 120 mil en efectivo', type: 'income', amount: 120000, categoryId: 'negocio', accountId: 'efectivo' },
+    { q: 'me consignaron 800 mil del bono', type: 'income', amount: 800000, categoryId: 'salario', accountId: null, prompt: 'missing_account' },
+    { q: 'me transfirieron 200 mil a Nu', type: 'income', amount: 200000, accountId: 'nu_cuenta' },
+    { q: 'cobre 250 mil de un cliente en Nequi', type: 'income', amount: 250000, categoryId: 'freelance', accountId: 'nequi' },
+
+    // Compound amounts & Colombian slang
+    { q: 'mil quinientos', type: 'expense', amount: 1500, accountId: null, prompt: 'missing_account' },
+    { q: 'mil doscientos en bus', type: 'expense', amount: 1200, categoryId: 'transporte', accountId: null, prompt: 'missing_account' },
+    { q: 'mil 500 en empanada con efectivo', type: 'expense', amount: 1500, categoryId: 'alimentacion', accountId: 'efectivo' },
+    { q: 'gasté 15 mil en almuerzo con Nequi', type: 'expense', amount: 15000, categoryId: 'alimentacion', accountId: 'nequi', date: '2026-12-26' },
+    { q: 'ayer pagué 8 lucas de bus', type: 'expense', amount: 8000, categoryId: 'transporte', accountId: null, prompt: 'missing_account', date: '2026-12-25' },
+    { q: 'compré una arepa con queso por 4500 en efectivo', type: 'expense', amount: 4500, categoryId: 'alimentacion', accountId: 'efectivo' },
+    { q: 'compré dos empanadas en tres mil quinientos con Nequi', type: 'expense', amount: 3500, categoryId: 'alimentacion', accountId: 'nequi' },
+    { q: 'pagué media luca de tinto en efectivo', type: 'expense', amount: 500, categoryId: 'alimentacion', accountId: 'efectivo' },
+    { q: 'quinientos pesos de pan en efectivo', type: 'expense', amount: 500, categoryId: 'alimentacion', accountId: 'efectivo' },
+    { q: 'gasté ciento veinte mil en el D1 con Nequi', type: 'expense', amount: 120000, categoryId: 'mercado', accountId: 'nequi' },
+    { q: 'pagué doscientos treinta y cinco mil de arriendo con Bancolombia', type: 'expense', amount: 235000, categoryId: 'vivienda', accountId: 'banco' },
+    { q: 'pagué un palo y medio de arriendo con Bancolombia', type: 'expense', amount: 1500000, categoryId: 'vivienda', accountId: 'banco' },
+    { q: 'compré buñuelo y pandebono 5 mil con efectivo', type: 'expense', amount: 5000, categoryId: 'alimentacion', accountId: 'efectivo' },
+    { q: 'almorcé bandeja paisa 28k con la Nu', type: 'expense', amount: 28000, categoryId: 'alimentacion', accountId: 'tc_nu' },
+    { q: 'pagué 2.950 de Transmilenio en efectivo', type: 'expense', amount: 2950, categoryId: 'transporte', accountId: 'efectivo' },
+    { q: 'pedí Frisby por 42 mil con la tarjeta Bancolombia', type: 'expense', amount: 42000, categoryId: 'alimentacion', accountId: 'tc_bancolombia' },
+    { q: 'tomé tinto en Juan Valdez 9 mil con Nequi', type: 'expense', amount: 9000, categoryId: 'alimentacion', accountId: 'nequi' },
+    { q: 'compré tamal y almojábana por 12 mil en efectivo', type: 'expense', amount: 12000, categoryId: 'alimentacion', accountId: 'efectivo' },
+    { q: 'antier tanqueé 60 mil de gasolina con la Nu', type: 'expense', amount: 60000, categoryId: 'transporte', accountId: 'tc_nu', date: '2026-12-24' },
+    { q: 'pagué 65 mil del recibo del agua con Bancolombia', type: 'expense', amount: 65000, categoryId: 'servicios', accountId: 'banco' },
+    { q: 'compré medicinas en Farmatodo por 38 mil con Nequi', type: 'expense', amount: 38000, categoryId: 'salud', accountId: 'nequi' },
+    { q: 'fui a cine por 32 mil con la tarjeta Bancolombia', type: 'expense', amount: 32000, categoryId: 'entretenimiento', accountId: 'tc_bancolombia' },
+    { q: 'compré salchipapa 22 mil con efectivo', type: 'expense', amount: 22000, categoryId: 'alimentacion', accountId: 'efectivo' },
+    { q: 'pagué parqueadero 10 mil en efectivo', type: 'expense', amount: 10000, categoryId: 'transporte', accountId: 'efectivo' },
+
+    // Missing amount / unknown account / no false positives
+    { q: 'compré café con Nequi', type: 'expense', amount: null, categoryId: 'alimentacion', accountId: 'nequi', needsAmount: true },
+    { q: 'gasté en almuerzo', type: 'expense', amount: null, categoryId: 'alimentacion', accountId: null, needsAmount: true, prompt: 'missing_account' },
+    { q: 'gasté 15 mil en almuerzo con PayPal', type: 'expense', amount: 15000, categoryId: 'alimentacion', accountId: null, prompt: 'unknown_account', unknownName: 'PayPal' },
   ];
 
-  for (const [input, expected] of cases) {
-    it(`parses "${input}" -> ${expected}`, () => {
-      assert.equal(parseMoneyAmount(input).amount, expected);
+  assert.ok(cases.length >= 55, `Expected at least 55 Colombian phrases, got ${cases.length}`);
+
+  for (const tc of cases) {
+    it(`phrase: "${tc.q}"`, () => {
+      const res = parseUtterance(tc.q, { now: FIXED_NOW, accounts: DEFAULT_ACCOUNTS });
+      assert.equal(res.items.length, 1, `Expected 1 item for "${tc.q}", got ${res.items.length}`);
+      const item = res.items[0];
+      assert.equal(item.type, tc.type, `type mismatch for "${tc.q}"`);
+      assert.equal(item.amount, tc.amount, `amount mismatch for "${tc.q}"`);
+      if (tc.categoryId !== undefined) assert.equal(item.categoryId, tc.categoryId, `category mismatch for "${tc.q}"`);
+      assert.equal(item.accountId, tc.accountId, `accountId mismatch for "${tc.q}"`);
+      if (tc.toAccountId !== undefined) assert.equal(item.toAccountId, tc.toAccountId, `toAccountId mismatch for "${tc.q}"`);
+      if (tc.date !== undefined) assert.equal(item.date, tc.date, `date mismatch for "${tc.q}"`);
+      if (tc.needsAmount) assert.equal(item.needsAmount, true);
+      if (tc.prompt) {
+        assert.equal(item.accountPromptReason, tc.prompt, `prompt mismatch for "${tc.q}"`);
+        assert.ok(item.accountCandidates.length >= 1, `expected candidates for "${tc.q}"`);
+      } else {
+        assert.equal(item.accountPromptReason, null, `unexpected prompt ${item.accountPromptReason} for "${tc.q}"`);
+      }
+      if (tc.unknownName) {
+        assert.equal(item.unknownAccountName, tc.unknownName);
+        assert.equal(item.unknownAccountReason, 'missing');
+      }
     });
   }
 });
 
-describe('dates, transfers, and learned rules', () => {
-  it('extracts "hace 3 días" without confusing 3 with amount', () => {
-    const res = parseUtterance('hace 3 días gasté 12 mil en farmacia', { now: FIXED_NOW });
-    assert.equal(res.items.length, 1);
-    assert.equal(res.items[0].date, '2026-12-23');
-    assert.equal(res.items[0].amount, 12000);
-    assert.equal(res.items[0].categoryId, 'salud');
+describe('multi-expense phrases, compound money formats, dates, learning, and hidden accounts', () => {
+  it('splits comma + y list, propagates date, and never assumes Efectivo', () => {
+    const res = parseUtterance('antier compré café 6000, pasaje 3200 y almuerzo 18 mil en efectivo', {
+      now: FIXED_NOW,
+      accounts: DEFAULT_ACCOUNTS,
+    });
+    assert.equal(res.items.length, 3);
+    assert.deepEqual(res.items.map((x) => x.amount), [6000, 3200, 18000]);
+    assert.deepEqual(res.items.map((x) => x.date), ['2026-12-24', '2026-12-24', '2026-12-24']);
+    assert.equal(res.items[0].accountId, null);
+    assert.equal(res.items[0].accountPromptReason, 'missing_account');
+    assert.equal(res.items[2].accountId, 'efectivo');
   });
 
-  it('parses "el lunes" and "15/03" relative to Colombia date', () => {
-    const mon = parseUtterance('el lunes pagué 20 mil de gasolina', { now: FIXED_NOW });
-    assert.equal(mon.items[0].date, '2026-12-21'); // Monday prior to Sat Dec 26
-    const md = parseUtterance('el 15/03 compré libro 45 mil', { now: FIXED_NOW });
-    assert.equal(md.items[0].date, '2026-03-15');
-    assert.equal(md.items[0].categoryId, 'educacion');
+  it('propagates explicit "todo con Nequi" across multiple items', () => {
+    const res = parseUtterance('gasté 15 mil en almuerzo y 8 lucas de bus todo con Nequi', {
+      now: FIXED_NOW,
+      accounts: DEFAULT_ACCOUNTS,
+    });
+    assert.equal(res.items.length, 2);
+    assert.equal(res.items[0].accountId, 'nequi');
+    assert.equal(res.items[1].accountId, 'nequi');
   });
 
-  it('detects transfers between accounts, withdrawals, and deposits', () => {
-    const t1 = parseUtterance('transferí 300 mil del banco a Nequi', { now: FIXED_NOW });
-    assert.equal(t1.items[0].type, 'transfer');
-    assert.equal(t1.items[0].amount, 300000);
-    assert.equal(t1.items[0].accountId, 'banco');
-    assert.equal(t1.items[0].toAccountId, 'nequi');
-
-    const t2 = parseUtterance('saqué 100 lucas del banco', { now: FIXED_NOW });
-    assert.equal(t2.items[0].type, 'transfer');
-    assert.equal(t2.items[0].amount, 100000);
-    assert.equal(t2.items[0].accountId, 'banco');
-    assert.equal(t2.items[0].toAccountId, 'efectivo');
-
-    const t3 = parseUtterance('metí 50 mil a Nequi', { now: FIXED_NOW });
-    assert.equal(t3.items[0].type, 'transfer');
-    assert.equal(t3.items[0].amount, 50000);
-    assert.equal(t3.items[0].accountId, 'efectivo');
-    assert.equal(t3.items[0].toAccountId, 'nequi');
+  it('does NOT split compound Spanish number "treinta y cinco mil"', () => {
+    const res = parseUtterance('treinta y cinco mil en rappi y quince mil en taxi', {
+      now: FIXED_NOW,
+      accounts: DEFAULT_ACCOUNTS,
+    });
+    assert.equal(res.items.length, 2);
+    assert.equal(res.items[0].amount, 35000);
+    assert.equal(res.items[1].amount, 15000);
   });
 
-  it('prioritizes user-learned category corrections over defaults and built-in keywords', () => {
-    const initial = parseUtterance('gasté 25 mil en don pepe', { now: FIXED_NOW });
-    assert.equal(initial.items[0].categoryId, 'otros_gastos');
-    assert.equal(initial.items[0].learnedMatch, false);
-
-    const rules = buildLearnedRules('don pepe', 'alimentacion', 'expense', [], '2026-12-26T15:00:00-05:00');
-    const learned = parseUtterance('gasté 14 mil en don pepe', { now: FIXED_NOW, learnedRules: rules });
-    assert.equal(learned.items[0].categoryId, 'alimentacion');
-    assert.equal(learned.items[0].learnedMatch, true);
+  it('handles mixed expenses and income in one sentence', () => {
+    const res = parseUtterance(
+      'ayer pagué 50 mil de mercado con Bancolombia, luego 12 mil en Uber con Nequi y me entraron 200 mil de freelance en Nu cuenta',
+      { now: FIXED_NOW, accounts: DEFAULT_ACCOUNTS }
+    );
+    assert.equal(res.items.length, 3);
+    assert.equal(res.items[0].accountId, 'banco');
+    assert.equal(res.items[1].accountId, 'nequi');
+    assert.equal(res.items[2].type, 'income');
+    assert.equal(res.items[2].accountId, 'nu_cuenta');
   });
-});
 
-describe('implicit-1 compound thousands and millions', () => {
-  it('parses "mil quinientos" -> 1500 and "mil doscientos en bus" -> 1200', () => {
+  it('handles compound money formats and coin guard', () => {
     assert.equal(parseMoneyAmount('mil quinientos').amount, 1500);
-    const bus = parseUtterance('mil doscientos en bus', { now: FIXED_NOW });
-    assert.equal(bus.items.length, 1);
-    assert.equal(bus.items[0].amount, 1200);
-    assert.equal(bus.items[0].categoryId, 'transporte');
-    assert.equal(bus.items[0].note, 'Bus');
-
-    const emp = parseUtterance('mil 500 en empanada', { now: FIXED_NOW });
-    assert.equal(emp.items[0].amount, 1500);
-    assert.equal(emp.items[0].categoryId, 'alimentacion');
-
     assert.equal(parseMoneyAmount('mil ciento cincuenta').amount, 1150);
     assert.equal(parseMoneyAmount('mil y medio').amount, 1500);
     assert.equal(parseMoneyAmount('una luca y media').amount, 1500);
     assert.equal(parseMoneyAmount('millón quinientos').amount, 1500000);
     assert.equal(parseMoneyAmount('millón doscientos mil').amount, 1200000);
+    assert.equal(parseMoneyAmount('1.5 millones').amount, 1500000);
+    assert.equal(parseMoneyAmount('12,5 mil').amount, 12500);
+    assert.equal(parseMoneyAmount('15k').amount, 15000);
+    assert.equal(parseMoneyAmount('$18.500').amount, 18500);
+    assert.equal(parseMoneyAmount('2.500.000').amount, 2500000);
+    assert.equal(parseMoneyAmount('dos millones quinientos mil').amount, 2500000);
+    assert.equal(parseMoneyAmount('tres mil quinientos').amount, 3500);
+    assert.equal(parseMoneyAmount('3 mil 500').amount, 3500);
+
+    const guard = parseUtterance('gasté 10 mil dos empanadas en efectivo', { now: FIXED_NOW, accounts: DEFAULT_ACCOUNTS });
+    assert.equal(guard.items[0].amount, 10000);
+    assert.equal(guard.items[0].categoryId, 'alimentacion');
   });
 
-  it('does NOT merge small item counts like "gasté 10 mil dos empanadas"', () => {
-    const res = parseUtterance('gasté 10 mil dos empanadas', { now: FIXED_NOW });
-    assert.equal(res.items.length, 1);
-    assert.equal(res.items[0].amount, 10000);
-    assert.equal(res.items[0].categoryId, 'alimentacion');
-  });
-});
+  it('extracts relative dates and warns on hidden accounts without assuming Efectivo', () => {
+    const rDate = parseUtterance('hace 3 días gasté 12 mil en farmacia con Nequi', { now: FIXED_NOW, accounts: DEFAULT_ACCOUNTS });
+    assert.equal(rDate.items[0].date, '2026-12-23');
+    assert.equal(rDate.items[0].categoryId, 'salud');
 
-describe('Colombian common foods -> alimentacion', () => {
-  const foods = [
-    'empanada', 'empanadas', 'arepa', 'arepas', 'buñuelo', 'pandebono',
-    'tamal', 'almojábana', 'bandeja paisa', 'salchipapa', 'tinto',
-  ];
-
-  for (const food of foods) {
-    it(`classifies "${food}" as alimentacion`, () => {
-      const res = parseUtterance(`compré 5 mil de ${food}`, { now: FIXED_NOW });
-      assert.equal(res.items[0].categoryId, 'alimentacion');
-      assert.equal(res.items[0].accountWarning, null);
-    });
-  }
-
-  it('classifies water bill as servicios', () => {
-    const res = parseUtterance('pagué 60 mil del recibo del agua', { now: FIXED_NOW });
-    assert.equal(res.items[0].categoryId, 'servicios');
-  });
-});
-
-describe('Daviplata, custom/renamed accounts & categories, and unknown account warnings', () => {
-  it('recognizes Daviplata out of the box', () => {
-    const res = parseUtterance('gasté 15 mil en arepa con Daviplata', { now: FIXED_NOW, accounts: DEFAULT_ACCOUNTS });
-    assert.equal(res.items[0].accountId, 'daviplata');
-    assert.equal(res.items[0].categoryId, 'alimentacion');
-    assert.equal(res.items[0].accountWarning, null);
+    const withHidden = DEFAULT_ACCOUNTS.map((a) => (a.id === 'tc_nu' ? { ...a, hidden: true } : a));
+    const rHidden = parseUtterance('gasté 10 mil con la Nu', { now: FIXED_NOW, accounts: withHidden });
+    assert.equal(rHidden.items[0].unknownAccountReason, 'hidden');
+    assert.equal(rHidden.items[0].unknownAccountId, 'tc_nu');
+    assert.equal(rHidden.items[0].accountId, null);
+    assert.equal(rHidden.items[0].accountPromptReason, 'hidden_account');
   });
 
-  it('matches custom/renamed accounts and categories dynamically', () => {
+  it('matches custom/renamed accounts, categories, and learned rules without false warnings', () => {
     const customAccounts = [
       ...DEFAULT_ACCOUNTS,
-      { id: 'acc_ahorros', name: 'Ahorros', hidden: false },
+      { id: 'daviplata', name: 'Daviplata', kind: 'asset', hidden: false },
+      { id: 'acc_ahorros', name: 'Alcancia', kind: 'asset', hidden: false },
     ];
     const customCategories = [
       ...DEFAULT_CATEGORIES,
       { id: 'cat_mascotas', name: 'Mascotas', type: 'expense', hidden: false },
     ];
-    const res = parseUtterance('gasté 40 mil en mascotas con ahorros', {
+    const rCustom = parseUtterance('gasté 40 mil en mascotas con alcancia', {
       now: FIXED_NOW,
       accounts: customAccounts,
       categories: customCategories,
     });
-    assert.equal(res.items[0].accountId, 'acc_ahorros');
-    assert.equal(res.items[0].categoryId, 'cat_mascotas');
-    assert.equal(res.items[0].accountWarning, null);
-  });
+    assert.equal(rCustom.items[0].accountId, 'acc_ahorros');
+    assert.equal(rCustom.items[0].categoryId, 'cat_mascotas');
 
-  it('warns when user mentions an account that does not exist', () => {
-    const r1 = parseUtterance('gasté 15 mil en almuerzo con PayPal', { now: FIXED_NOW, accounts: DEFAULT_ACCOUNTS });
-    assert.equal(r1.items[0].unknownAccountReason, 'missing');
-    assert.equal(r1.items[0].unknownAccountName, 'PayPal');
-    assert.match(r1.items[0].accountWarning, /PayPal/);
-    assert.equal(r1.items[0].accountId, 'efectivo');
-    assert.equal(r1.items[0].note, 'Almuerzo');
-    assert.ok(r1.warnings.length > 0);
+    const rDavi = parseUtterance('compré jugo de lulo 5 mil con Daviplata', {
+      now: FIXED_NOW,
+      accounts: customAccounts,
+    });
+    assert.equal(rDavi.items[0].accountId, 'daviplata');
+    assert.equal(rDavi.items[0].accountPromptReason, null);
+    assert.equal(rDavi.items[0].categoryId, 'alimentacion');
 
-    const r2 = parseUtterance('gasté 20 mil con Nu', { now: FIXED_NOW, accounts: DEFAULT_ACCOUNTS });
-    assert.equal(r2.items[0].unknownAccountName, 'Nu');
-    assert.match(r2.items[0].accountWarning, /Nu/);
+    const rAmigos = parseUtterance('gasté 20 mil en almuerzo con amigos en efectivo', {
+      now: FIXED_NOW,
+      accounts: DEFAULT_ACCOUNTS,
+    });
+    assert.equal(rAmigos.items[0].accountId, 'efectivo');
+    assert.equal(rAmigos.items[0].accountWarning, null);
 
-    const r3 = parseUtterance('pagué 30 mil con cuenta Viajes', { now: FIXED_NOW, accounts: DEFAULT_ACCOUNTS });
-    assert.equal(r3.items[0].unknownAccountName, 'Viajes');
-    assert.match(r3.items[0].accountWarning, /Viajes/);
-  });
-
-  it('warns when user mentions a hidden account', () => {
-    const accountsWithHidden = DEFAULT_ACCOUNTS.map((a) => (a.id === 'daviplata' ? { ...a, hidden: true } : a));
-    const res = parseUtterance('gasté 10 mil con Daviplata', { now: FIXED_NOW, accounts: accountsWithHidden });
-    assert.equal(res.items[0].unknownAccountReason, 'hidden');
-    assert.equal(res.items[0].unknownAccountId, 'daviplata');
-    assert.match(res.items[0].accountWarning, /oculta/i);
-    assert.equal(res.items[0].accountId, 'efectivo');
-  });
-
-  it('does NOT trigger false account warnings for "con <comida>" or "con amigos"', () => {
-    const r1 = parseUtterance('compré arepa con queso 5 mil', { now: FIXED_NOW, accounts: DEFAULT_ACCOUNTS });
-    assert.equal(r1.items[0].accountWarning, null);
-    assert.equal(r1.items[0].categoryId, 'alimentacion');
-
-    const r2 = parseUtterance('gasté 20 mil en almuerzo con amigos', { now: FIXED_NOW, accounts: DEFAULT_ACCOUNTS });
-    assert.equal(r2.items[0].accountWarning, null);
-    assert.equal(r2.items[0].categoryId, 'alimentacion');
+    const rules = buildLearnedRules('don pepe', 'alimentacion', 'expense', [], '2026-12-26T15:00:00-05:00');
+    const learned = parseUtterance('gasté 14 mil en don pepe con Nequi', { now: FIXED_NOW, learnedRules: rules, accounts: DEFAULT_ACCOUNTS });
+    assert.equal(learned.items[0].categoryId, 'alimentacion');
+    assert.equal(learned.items[0].learnedMatch, true);
   });
 });

@@ -6,7 +6,6 @@ import {
   SCHEMA_VERSION,
 } from '../core/constants.js';
 import { getColombiaISO } from '../core/colombia-time.js';
-import { normalizeText } from '../core/learning.js';
 import {
   STORES,
   deleteByKey,
@@ -16,6 +15,7 @@ import {
   putOne,
   replaceStoresAtomic,
 } from './indexeddb.js';
+import { migrateDataToV2 } from './migrations.js';
 
 function sortByOrder(list) {
   return [...list].sort((a, b) => (a.order ?? 99) - (b.order ?? 99));
@@ -30,56 +30,56 @@ export async function initRepository() {
     accounts = DEFAULT_ACCOUNTS.map((a) => ({ ...a, hidden: Boolean(a.hidden) }));
     await putMany(STORES.ACCOUNTS, accounts);
     freshAccountsSeed = true;
-  } else {
-    accounts = accounts.map((a) => ({ ...a, hidden: Boolean(a.hidden) }));
   }
 
   let categories = await getAll(STORES.CATEGORIES);
   if (categories.length === 0) {
     categories = DEFAULT_CATEGORIES.map((c) => ({ ...c, hidden: Boolean(c.hidden) }));
     await putMany(STORES.CATEGORIES, categories);
-  } else {
-    categories = categories.map((c) => ({ ...c, hidden: Boolean(c.hidden) }));
   }
 
   let settings = await getByKey(STORES.SETTINGS, DEFAULT_SETTINGS.id);
   let settingsDirty = false;
   if (!settings) {
-    settings = { ...DEFAULT_SETTINGS, firstUsedAt: nowISO, daviplataMigrated: true };
+    settings = {
+      ...DEFAULT_SETTINGS,
+      firstUsedAt: nowISO,
+      daviplataMigrated: true,
+      schemaMigratedVersion: SCHEMA_VERSION,
+    };
     settingsDirty = true;
   } else {
+    const rawMigratedVersion = settings.schemaMigratedVersion;
     settings = { ...DEFAULT_SETTINGS, ...settings };
     if (!settings.firstUsedAt) {
       settings.firstUsedAt = nowISO;
       settingsDirty = true;
     }
-    if (freshAccountsSeed && !settings.daviplataMigrated) {
+    if (freshAccountsSeed) {
       settings.daviplataMigrated = true;
+      settings.schemaMigratedVersion = SCHEMA_VERSION;
       settingsDirty = true;
+    } else if (rawMigratedVersion === undefined) {
+      // Existing v1 user (1.0 or 1.1) before schemaMigratedVersion existed
+      settings.schemaMigratedVersion = 1;
     }
   }
 
-  // One-time migration for existing v1 users: add Daviplata without overwriting existing accounts
-  if (!settings.daviplataMigrated) {
-    const hasDaviplata = accounts.some(
-      (a) => a.id === 'daviplata' || normalizeText(a.name) === 'daviplata'
-    );
-    if (!hasDaviplata) {
-      const daviplataTemplate = DEFAULT_ACCOUNTS.find((a) => a.id === 'daviplata');
-      if (daviplataTemplate) {
-        const nextOrder = Math.max(0, ...accounts.map((a) => Number(a.order) || 0)) + 1;
-        const banco = accounts.find((a) => a.id === 'banco');
-        const newAcc = {
-          ...daviplataTemplate,
-          order: banco ? Math.max(1, (Number(banco.order) || 4) - 0.5) : nextOrder,
-          hidden: false,
-        };
-        await putOne(STORES.ACCOUNTS, newAcc);
-        accounts = [...accounts, newAcc];
-      }
+  if (!freshAccountsSeed) {
+    const migrated = migrateDataToV2({ accounts, categories, settings });
+    accounts = migrated.accounts;
+    categories = migrated.categories;
+    settings = migrated.settings;
+
+    if (migrated.changedAccounts.length > 0) {
+      await putMany(STORES.ACCOUNTS, migrated.changedAccounts);
     }
-    settings.daviplataMigrated = true;
-    settingsDirty = true;
+    if (migrated.changedCategories.length > 0) {
+      await putMany(STORES.CATEGORIES, migrated.changedCategories);
+    }
+    if (migrated.settingsChanged) {
+      settingsDirty = true;
+    }
   }
 
   if (settingsDirty) {
@@ -180,6 +180,7 @@ export async function importFullBackup(payload, mode = 'replace') {
   const incomingRules = Array.isArray(payload.learnedRules) ? payload.learnedRules : [];
 
   if (mode === 'replace') {
+    const incomingSchemaVer = Number(payload.schemaVersion || payload.settings?.schemaMigratedVersion || 1);
     const nextSettings = {
       ...DEFAULT_SETTINGS,
       ...(payload.settings || {}),
@@ -187,6 +188,7 @@ export async function importFullBackup(payload, mode = 'replace') {
       firstUsedAt: payload.settings?.firstUsedAt || nowISO,
       lastBackupAt: nowISO,
       backupReminderSnoozedUntil: null,
+      schemaMigratedVersion: incomingSchemaVer >= 2 ? SCHEMA_VERSION : 1,
     };
 
     await replaceStoresAtomic({
@@ -235,6 +237,7 @@ export async function clearAllUserData() {
     lastBackupAt: null,
     backupReminderSnoozedUntil: null,
     daviplataMigrated: true,
+    schemaMigratedVersion: SCHEMA_VERSION,
   };
   await replaceStoresAtomic({
     [STORES.ACCOUNTS]: DEFAULT_ACCOUNTS.map((a) => ({ ...a })),

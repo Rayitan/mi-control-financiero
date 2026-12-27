@@ -2,6 +2,7 @@ import {
   calculateAccountBalances,
   calculateBudgetStatuses,
   calculateCategoryBreakdown,
+  calculatePaymentMethodBreakdown,
   calculateSixMonthEvolution,
   compareWithPreviousMonth,
   getRecurringAlerts,
@@ -17,9 +18,14 @@ import {
   setBudgetSection,
   setSelectedMonth,
   snoozeBackupReminder,
+  updateDashboardFilters,
   updateHistoryFilters,
 } from '../services/state.js';
-import { renderCategoryDonut, renderSixMonthChart } from './charts.js';
+import {
+  renderCategoryDonut,
+  renderPaymentMethodBreakdown,
+  renderSixMonthChart,
+} from './charts.js';
 import { downloadTextFile } from './file-utils.js';
 import { escapeHtml, icon } from './icons.js';
 import { openQuickAddSheet } from './quick-add.js';
@@ -48,15 +54,29 @@ export function renderDashboard(container, state) {
   const today = getTodayColombia();
   const masked = Boolean(state.settings.privacyMode);
   const monthKey = state.selectedMonth;
+  const dashFilters = state.dashboardFilters || { accountId: 'all', categoryId: 'all' };
   const { accountsMap, categoriesMap } = getMaps();
 
   const balances = calculateAccountBalances(state.accounts, state.transactions);
   const comparison = compareWithPreviousMonth(state.transactions, monthKey);
-  const breakdown = calculateCategoryBreakdown(state.transactions, state.categories, monthKey, 'expense');
+  const breakdown = calculateCategoryBreakdown(state.transactions, state.categories, monthKey, 'expense', {
+    accountId: dashFilters.accountId,
+    categoryId: dashFilters.categoryId,
+    accounts: state.accounts,
+  });
+  const pmBreakdown = calculatePaymentMethodBreakdown(state.transactions, state.accounts, monthKey, {
+    accountId: dashFilters.accountId,
+    categoryId: dashFilters.categoryId,
+  });
   const evolution = calculateSixMonthEvolution(state.transactions, monthKey);
   const budgetStatus = calculateBudgetStatuses(state.budgets, state.transactions, state.categories, monthKey);
   const recurringAlerts = getRecurringAlerts(state.recurring, today);
   const backupReminder = shouldShowBackupReminder(state.settings, state.transactions.length, today);
+
+  const visibleAccounts = state.accounts.filter((a) => !a.hidden);
+  const visibleAssetAccounts = visibleAccounts.filter((a) => a.kind !== 'credit');
+  const visibleCreditCards = visibleAccounts.filter((a) => a.kind === 'credit');
+  const visibleExpenseCats = state.categories.filter((c) => c.type === 'expense' && !c.hidden);
 
   const recentTxs = [...state.transactions]
     .sort((a, b) => {
@@ -133,14 +153,13 @@ export function renderDashboard(container, state) {
     `);
   }
 
-  const visibleAccounts = state.accounts.filter((a) => !a.hidden);
-  const stripColsClass = visibleAccounts.length === 1
+  const stripColsClass = visibleAssetAccounts.length === 1
     ? 'cols-1'
-    : visibleAccounts.length === 3
+    : visibleAssetAccounts.length === 3
       ? 'cols-3'
       : '';
 
-  const accountPills = visibleAccounts.map((acc) => {
+  const accountPills = visibleAssetAccounts.map((acc) => {
     const bal = balances.byAccount[acc.id] ?? 0;
     return `
       <button type="button" class="account-pill" data-filter-account="${escapeHtml(acc.id)}">
@@ -152,6 +171,65 @@ export function renderDashboard(container, state) {
       </button>
     `;
   }).join('');
+
+  const defaultAssetId = visibleAssetAccounts.find((a) => a.id === state.settings.defaultAccountId)?.id
+    || visibleAssetAccounts.find((a) => a.id === 'nequi')?.id
+    || visibleAssetAccounts[0]?.id
+    || state.accounts[0]?.id
+    || 'efectivo';
+
+  const creditCardsMarkup = (visibleCreditCards.length > 0 || balances.totalCreditDebt > 0) ? `
+    <section class="card" id="dash-credit-cards" aria-label="Deuda en tarjetas de crédito">
+      <div class="card-header">
+        <h2 class="card-title">Deuda en tarjetas</h2>
+        <span class="badge ${balances.totalCreditDebt > 0 ? 'badge-danger' : 'badge-ok'} amount" id="dash-total-credit-debt">
+          ${escapeHtml(formatCOP(balances.totalCreditDebt, { masked }))}
+        </span>
+      </div>
+      <div class="credit-card-list">
+        ${visibleCreditCards.map((card) => {
+          const debt = balances.creditDebtByAccount[card.id] ?? 0;
+          const over = balances.creditOverpaymentByAccount[card.id] ?? 0;
+          const debtLabel = debt > 0
+            ? `Deuda: ${formatCOP(debt, { masked })}`
+            : over > 0
+              ? `Saldo a favor: ${formatCOP(over, { masked })}`
+              : 'Al día ($0)';
+          const debtClass = debt > 0 ? 'has-debt' : over > 0 ? 'has-credit' : '';
+          return `
+            <div class="credit-card-row" data-credit-card-row="${escapeHtml(card.id)}">
+              <button type="button" class="credit-card-info-btn" data-filter-account="${escapeHtml(card.id)}">
+                <span class="tx-icon" style="width:36px;height:36px;border-radius:11px;background:${escapeHtml(card.color)}1C;color:${escapeHtml(card.color)}">
+                  ${icon(card.icon || 'credit-card', { size: 18 })}
+                </span>
+                <div class="credit-card-meta">
+                  <div class="credit-card-name">${escapeHtml(card.name)}</div>
+                  <div class="credit-card-debt amount ${debtClass}">${escapeHtml(debtLabel)}</div>
+                </div>
+              </button>
+              <button type="button" class="btn btn-soft btn-sm credit-card-pay-btn" data-pay-card="${escapeHtml(card.id)}">Pagar</button>
+            </div>
+          `;
+        }).join('')}
+      </div>
+    </section>
+  ` : '';
+
+  const hasDashFilters = dashFilters.accountId !== 'all' || dashFilters.categoryId !== 'all';
+  const filterAccountOptions = [
+    `<option value="all" ${dashFilters.accountId === 'all' ? 'selected' : ''}>Todos</option>`,
+    `<option value="assets" ${dashFilters.accountId === 'assets' ? 'selected' : ''}>Solo cuentas</option>`,
+    `<option value="credit" ${dashFilters.accountId === 'credit' ? 'selected' : ''}>Solo tarjetas</option>`,
+    ...visibleAccounts.map((a) => `
+      <option value="${escapeHtml(a.id)}" ${dashFilters.accountId === a.id ? 'selected' : ''}>${escapeHtml(a.name)}${a.kind === 'credit' ? ' (TC)' : ''}</option>
+    `),
+  ].join('');
+  const filterCategoryOptions = [
+    `<option value="all" ${dashFilters.categoryId === 'all' ? 'selected' : ''}>Todas</option>`,
+    ...visibleExpenseCats.map((c) => `
+      <option value="${escapeHtml(c.id)}" ${dashFilters.categoryId === c.id ? 'selected' : ''}>${escapeHtml(c.name)}</option>
+    `),
+  ].join('');
 
   const netLabel = comparison.current.net >= 0 ? 'Balance del mes' : 'Déficit del mes';
 
@@ -174,17 +252,27 @@ export function renderDashboard(container, state) {
 
     ${alertCards.length > 0 ? `<div class="alerts-stack">${alertCards.join('')}</div>` : ''}
 
-    <section class="hero-card" aria-label="Saldo total">
+    <section class="hero-card" aria-label="Saldo total disponible">
       <div class="hero-top">
         <span class="hero-label">Saldo total disponible</span>
         <span class="hero-label">${escapeHtml(formatMonthLabel(monthKey, true))}</span>
       </div>
-      <div class="hero-balance amount" id="dash-total-balance">${escapeHtml(formatCOP(balances.totalBalance, { masked }))}</div>
-      <p class="hero-net amount">${escapeHtml(netLabel)}: ${escapeHtml(formatCOP(Math.abs(comparison.current.net), { masked }))}</p>
+      <div class="hero-balance amount" id="dash-total-balance">${escapeHtml(formatCOP(balances.totalAvailable, { masked }))}</div>
+      <div class="hero-debt-row">
+        <p class="hero-net amount" style="margin-top:0;">${escapeHtml(netLabel)}: ${escapeHtml(formatCOP(Math.abs(comparison.current.net), { masked }))}</p>
+        ${balances.totalCreditDebt > 0 ? `
+          <span class="hero-debt-pill amount" id="hero-credit-debt-pill">
+            ${icon('credit-card', { size: 12 })}
+            <span>Deuda: ${escapeHtml(formatCOP(balances.totalCreditDebt, { masked }))}</span>
+          </span>
+        ` : ''}
+      </div>
       <div class="accounts-strip ${stripColsClass}">
         ${accountPills}
       </div>
     </section>
+
+    ${creditCardsMarkup}
 
     <section class="kpi-grid" aria-label="Resumen del mes">
       <div class="kpi-card">
@@ -209,12 +297,46 @@ export function renderDashboard(container, state) {
       </div>
     </section>
 
+    <section class="card dash-filter-card" id="dash-filters" aria-label="Filtros de gastos del Dashboard">
+      <div class="dash-filter-head">
+        <span class="section-label" style="margin:0;">Filtrar gráficas</span>
+        ${hasDashFilters ? `<button type="button" class="card-link" id="dash-clear-filters" style="padding:2px 4px;">Limpiar filtros</button>` : ''}
+      </div>
+      <div class="chips-row" role="group" aria-label="Alcance de medio de pago">
+        <button type="button" class="chip ${dashFilters.accountId === 'all' ? 'is-active' : ''}" data-dash-scope="all">Todos</button>
+        <button type="button" class="chip ${dashFilters.accountId === 'assets' ? 'is-active' : ''}" data-dash-scope="assets">Cuentas</button>
+        <button type="button" class="chip ${dashFilters.accountId === 'credit' ? 'is-active' : ''}" data-dash-scope="credit">Tarjetas</button>
+      </div>
+      <div class="field-row-2">
+        <div class="field">
+          <label class="field-label" for="dash-filter-account">Medio de pago</label>
+          <select id="dash-filter-account" aria-label="Filtrar gráficas por medio de pago">
+            ${filterAccountOptions}
+          </select>
+        </div>
+        <div class="field">
+          <label class="field-label" for="dash-filter-category">Categoría</label>
+          <select id="dash-filter-category" aria-label="Filtrar gráficas por categoría">
+            ${filterCategoryOptions}
+          </select>
+        </div>
+      </div>
+    </section>
+
     <section class="card" aria-label="Gastos por categoría">
       <div class="card-header">
         <h2 class="card-title">Gastos por categoría</h2>
         <span class="text-muted" style="font-size:12px;">${escapeHtml(formatMonthLabel(monthKey, true))}</span>
       </div>
       <div id="dash-donut-chart"></div>
+    </section>
+
+    <section class="card" aria-label="Gastos por medio de pago">
+      <div class="card-header">
+        <h2 class="card-title">Gastos por medio de pago</h2>
+        <span class="text-muted amount" style="font-size:12px;">${escapeHtml(formatCOP(pmBreakdown.grandTotal, { masked }))}</span>
+      </div>
+      <div id="dash-payment-method-chart"></div>
     </section>
 
     <section class="card" aria-label="Evolución de 6 meses">
@@ -244,11 +366,21 @@ export function renderDashboard(container, state) {
     </section>
   `;
 
-  // Render SVG charts
+  // Render charts
   renderCategoryDonut(container.querySelector('#dash-donut-chart'), breakdown, {
     masked,
     onSelectCategory: (catId) => {
-      updateHistoryFilters({ categoryId: catId, type: 'expense' }, { replace: true });
+      const accountFilter = dashFilters.accountId !== 'all' && dashFilters.accountId !== 'assets' && dashFilters.accountId !== 'credit'
+        ? dashFilters.accountId
+        : 'all';
+      updateHistoryFilters({ categoryId: catId, accountId: accountFilter, type: 'expense' }, { replace: true });
+      setActiveTab('historial');
+    },
+  });
+  renderPaymentMethodBreakdown(container.querySelector('#dash-payment-method-chart'), pmBreakdown, {
+    masked,
+    onSelectAccount: (accId) => {
+      updateHistoryFilters({ accountId: accId, type: 'expense' }, { replace: true });
       setActiveTab('historial');
     },
   });
@@ -269,6 +401,42 @@ export function renderDashboard(container, state) {
   });
   container.querySelector('#dash-see-all')?.addEventListener('click', () => {
     setActiveTab('historial');
+  });
+
+  // Dashboard filters
+  container.querySelectorAll('[data-dash-scope]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      updateDashboardFilters({ accountId: btn.getAttribute('data-dash-scope') });
+    });
+  });
+  container.querySelector('#dash-filter-account')?.addEventListener('change', (e) => {
+    updateDashboardFilters({ accountId: e.target.value });
+  });
+  container.querySelector('#dash-filter-category')?.addEventListener('change', (e) => {
+    updateDashboardFilters({ categoryId: e.target.value });
+  });
+  container.querySelector('#dash-clear-filters')?.addEventListener('click', () => {
+    updateDashboardFilters({}, { replace: true });
+  });
+
+  // Pay credit card button
+  container.querySelectorAll('[data-pay-card]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const cardId = btn.getAttribute('data-pay-card');
+      const card = accountsMap[cardId];
+      if (!card) return;
+      const debt = balances.creditDebtByAccount[cardId] ?? 0;
+      openQuickAddSheet({
+        mode: 'manual',
+        preset: {
+          type: 'transfer',
+          accountId: defaultAssetId !== cardId ? defaultAssetId : (visibleAccounts.find((a) => a.id !== cardId)?.id || defaultAssetId),
+          toAccountId: cardId,
+          amount: debt > 0 ? debt : '',
+          note: `Pago ${card.name}`,
+        },
+      });
+    });
   });
 
   container.querySelectorAll('[data-filter-account]').forEach((btn) => {

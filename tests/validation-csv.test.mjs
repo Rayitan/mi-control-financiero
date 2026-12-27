@@ -204,25 +204,31 @@ describe('Static offline & GitHub Pages integrity', () => {
     }
   });
 
-  it('verifies sw.js uses versioned >= v2 cache, SKIP_WAITING, network-first, and never touches IndexedDB', () => {
+  it('verifies sw.js uses versioned >= v3 cache, cache:reload install, SKIP_WAITING, network-first, and never touches IndexedDB', () => {
     const swText = fs.readFileSync(path.join(REPO_ROOT, 'sw.js'), 'utf8');
     const verMatch = /CACHE_VERSION\s*=\s*'v(\d+)'/.exec(swText);
-    assert.ok(verMatch && Number(verMatch[1]) >= 2, 'CACHE_VERSION must be >= v2');
+    assert.ok(verMatch && Number(verMatch[1]) >= 3, 'CACHE_VERSION must be >= v3');
     assert.match(swText, /SKIP_WAITING/);
+    assert.match(swText, /cache:\s*'reload'/);
     assert.match(swText, /cache:\s*'no-cache'/);
+    assert.match(swText, /ignoreSearch:\s*true/);
     const withoutPrecachePath = swText.replace(/\.\/src\/db\/indexeddb\.js/g, '');
     assert.ok(!/indexedDB/i.test(withoutPrecachePath), 'sw.js must never touch or delete IndexedDB');
     assert.ok(swText.includes('./src/services/storage-persistence.js'));
+    assert.ok(swText.includes('./src/db/migrations.js'));
   });
 });
 
 describe('account and category validation', () => {
-  it('validates account names, uniqueness, and initial balances', () => {
+  it('validates account names (up to 40 chars), kind, uniqueness, and initial balances', () => {
     assert.equal(validateAccount({ name: 'Bancolombia', initialBalance: 0 }, DEFAULT_ACCOUNTS).valid, true);
+    assert.equal(validateAccount({ name: 'Tarjeta de crédito Davivienda', kind: 'credit', initialBalance: -150000 }, DEFAULT_ACCOUNTS).valid, true);
+    assert.equal(validateAccount({ name: 'Inválida', kind: 'loan', initialBalance: 0 }, DEFAULT_ACCOUNTS).valid, false);
     assert.equal(validateAccount({ name: '   ', initialBalance: 0 }, DEFAULT_ACCOUNTS).valid, false);
     assert.equal(validateAccount({ name: 'nequí', initialBalance: 0 }, DEFAULT_ACCOUNTS).valid, false); // accent-normalized duplicate
     assert.equal(validateAccount({ name: 'Nequi', initialBalance: 1000 }, DEFAULT_ACCOUNTS, { editingId: 'nequi' }).valid, true);
     assert.equal(validateAccount({ name: 'Nu', initialBalance: 12.5 }, DEFAULT_ACCOUNTS).valid, false);
+    assert.equal(validateAccount({ name: 'Tarjeta de crédito Bancolombia', kind: 'credit', initialBalance: 0 }, DEFAULT_ACCOUNTS, { editingId: 'tc_bancolombia' }).valid, true);
   });
 
   it('validates category uniqueness per type while allowing same name across expense and income', () => {

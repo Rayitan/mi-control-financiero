@@ -25,6 +25,8 @@ const TAB_TITLES = {
 let waitingWorker = null;
 let reloadingForUpdate = false;
 let updateDismissed = false;
+let userClickedUpdate = false;
+let lastUpdateCheckAt = 0;
 
 function applyTheme(theme) {
   const safeTheme = theme === 'light' || theme === 'dark' ? theme : 'system';
@@ -102,9 +104,14 @@ function bindNavigation() {
     togglePrivacyMode();
   });
 
-  document.getElementById('btn-sw-update')?.addEventListener('click', () => {
-    if (waitingWorker) {
-      waitingWorker.postMessage({ type: 'SKIP_WAITING' });
+  document.getElementById('btn-sw-update')?.addEventListener('click', async () => {
+    userClickedUpdate = true;
+    const worker = waitingWorker
+      || (await navigator.serviceWorker?.getRegistration?.('./'))?.waiting
+      || null;
+    if (worker) {
+      waitingWorker = worker;
+      worker.postMessage({ type: 'SKIP_WAITING' });
     } else {
       window.location.reload();
     }
@@ -145,21 +152,20 @@ function registerServiceWorker() {
 
   navigator.serviceWorker.addEventListener('controllerchange', () => {
     if (reloadingForUpdate) return;
-    if (waitingWorker) {
+    if (userClickedUpdate || waitingWorker) {
       reloadingForUpdate = true;
       window.location.reload();
     }
   });
 
-  window.addEventListener('load', () => {
+  const startRegistration = () => {
     navigator.serviceWorker.register('./sw.js', { scope: './', updateViaCache: 'none' })
       .then((reg) => {
         if (reg.waiting && navigator.serviceWorker.controller) {
           showUpdateBanner(reg.waiting);
         }
 
-        reg.addEventListener('updatefound', () => {
-          const worker = reg.installing;
+        const watchInstalling = (worker) => {
           if (!worker) return;
           worker.addEventListener('statechange', () => {
             if (worker.state === 'installed' && navigator.serviceWorker.controller) {
@@ -167,21 +173,38 @@ function registerServiceWorker() {
               showUpdateBanner(worker);
             }
           });
-        });
-
-        // Promptly check for updates when user returns to the app or regains connectivity
-        const checkUpdate = () => {
-          if (navigator.onLine) reg.update().catch(() => {});
         };
+
+        if (reg.installing) watchInstalling(reg.installing);
+        reg.addEventListener('updatefound', () => watchInstalling(reg.installing));
+
+        const checkUpdate = (force = false) => {
+          if (!navigator.onLine) return;
+          const now = Date.now();
+          if (!force && now - lastUpdateCheckAt < 10_000) return;
+          lastUpdateCheckAt = now;
+          reg.update().catch(() => {});
+        };
+
+        // Check right after boot, then on every iOS PWA resume / visibility / focus / reconnect
+        checkUpdate(true);
         document.addEventListener('visibilitychange', () => {
-          if (document.visibilityState === 'visible') checkUpdate();
+          if (document.visibilityState === 'visible') checkUpdate(false);
         });
-        window.addEventListener('online', checkUpdate);
+        window.addEventListener('pageshow', () => checkUpdate(false));
+        window.addEventListener('focus', () => checkUpdate(false));
+        window.addEventListener('online', () => checkUpdate(true));
       })
       .catch((err) => {
         console.warn('Service Worker no registrado:', err);
       });
-  });
+  };
+
+  if (document.readyState === 'complete') {
+    startRegistration();
+  } else {
+    window.addEventListener('load', startRegistration, { once: true });
+  }
 }
 
 async function boot() {

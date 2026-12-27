@@ -8,8 +8,10 @@ import {
   calculateCategoryBreakdown,
   calculateGoalProgress,
   calculateMonthlySummary,
+  calculatePaymentMethodBreakdown,
   calculateSixMonthEvolution,
   compareWithPreviousMonth,
+  filterExpensesForDashboard,
   filterTransactions,
   getRecurringAlerts,
   getRecurringDueInfo,
@@ -22,7 +24,7 @@ describe('calculateAccountBalances', () => {
     const accounts = [
       { ...byId.efectivo, initialBalance: 50000 },
       { ...byId.nequi, initialBalance: 100000 },
-      { ...byId.daviplata, initialBalance: 25000 },
+      { id: 'daviplata', name: 'Daviplata', kind: 'asset', initialBalance: 25000, hidden: false },
       { ...byId.banco, initialBalance: 1000000 },
     ];
     const transactions = [
@@ -38,7 +40,9 @@ describe('calculateAccountBalances', () => {
     assert.equal(res.byAccount.nequi, 335000);
     assert.equal(res.byAccount.daviplata, 75000);
     assert.equal(res.byAccount.banco, 2700000);
+    assert.equal(res.totalAvailable, 3152000);
     assert.equal(res.totalBalance, 3152000);
+    assert.equal(res.totalCreditDebt, 0);
 
     // Without transfers total must be identical
     const withoutTransfers = calculateAccountBalances(accounts, transactions.slice(0, 3));
@@ -47,6 +51,86 @@ describe('calculateAccountBalances', () => {
     // Hidden accounts still count toward totalBalance
     const withHidden = accounts.map((a) => (a.id === 'daviplata' ? { ...a, hidden: true } : a));
     assert.equal(calculateAccountBalances(withHidden, transactions).totalBalance, res.totalBalance);
+  });
+
+  it('tracks credit card debt separately from available balance and keeps netWorth invariant on bill payments', () => {
+    const accounts = DEFAULT_ACCOUNTS.map((a) => {
+      if (a.id === 'nequi') return { ...a, initialBalance: 500000 };
+      if (a.id === 'banco') return { ...a, initialBalance: 1000000 };
+      if (a.id === 'tc_bancolombia') return { ...a, initialBalance: -250000 }; // initial debt $250.000
+      return { ...a, initialBalance: 0 };
+    });
+
+    const txs = [
+      // Purchase on TC Bancolombia: expense + rises debt, does NOT touch totalAvailable
+      { id: 'p1', type: 'expense', amount: 120000, accountId: 'tc_bancolombia', categoryId: 'mercado', date: '2026-12-10' },
+      // Purchase on TC Nu: expense + rises debt
+      { id: 'p2', type: 'expense', amount: 200000, accountId: 'tc_nu', categoryId: 'ropa', date: '2026-12-11' },
+      // Pay TC Nu from Nequi: transfer -> drops available by 200k AND drops debt by 200k (NOT an expense!)
+      { id: 'pay1', type: 'transfer', amount: 200000, accountId: 'nequi', toAccountId: 'tc_nu', date: '2026-12-12' },
+      // Cash refund to TC Bancolombia: reduces debt
+      { id: 'ref1', type: 'income', amount: 50000, accountId: 'tc_bancolombia', categoryId: 'otros_ingresos', date: '2026-12-13' },
+    ];
+
+    const res = calculateAccountBalances(accounts, txs);
+    assert.equal(res.byAccount.nequi, 300000);
+    assert.equal(res.byAccount.banco, 1000000);
+    assert.equal(res.totalAvailable, 1300000);
+    assert.equal(res.totalBalance, 1300000); // never sums debt into available cash!
+    assert.equal(res.creditDebtByAccount.tc_bancolombia, 320000); // 250k + 120k - 50k
+    assert.equal(res.creditDebtByAccount.tc_nu, 0); // 200k - 200k
+    assert.equal(res.totalCreditDebt, 320000);
+    assert.equal(res.netWorth, 980000); // 1.300.000 - 320.000
+
+    // Compare netWorth before and after bill payment: invariant!
+    const beforePay = calculateAccountBalances(accounts, [txs[0], txs[1], txs[3]]);
+    assert.equal(beforePay.netWorth, res.netWorth);
+    assert.equal(beforePay.totalAvailable, 1500000);
+    assert.equal(beforePay.totalCreditDebt, 520000);
+
+    // Monthly expenses strictly exclude card payment transfer
+    const summary = calculateMonthlySummary(txs, '2026-12');
+    assert.equal(summary.expense, 320000);
+    assert.equal(summary.income, 50000);
+
+    // Overpayment handling
+    const over = calculateAccountBalances(
+      [{ id: 'tc_nu', name: 'Tarjeta Nu', kind: 'credit', initialBalance: 0 }],
+      [{ id: 'o1', type: 'transfer', amount: 100000, accountId: 'nequi', toAccountId: 'tc_nu', date: '2026-12-14' }]
+    );
+    assert.equal(over.creditDebtByAccount.tc_nu, 0);
+    assert.equal(over.creditOverpaymentByAccount.tc_nu, 100000);
+    assert.equal(over.totalCreditOverpayment, 100000);
+  });
+
+  it('computes Dashboard payment method breakdown and filtered category breakdown excluding transfers', () => {
+    const txs = [
+      { id: '1', type: 'expense', amount: 120000, accountId: 'tc_bancolombia', categoryId: 'mercado', date: '2026-12-05' },
+      { id: '2', type: 'expense', amount: 30000, accountId: 'tc_nu', categoryId: 'alimentacion', date: '2026-12-06' },
+      { id: '3', type: 'expense', amount: 50000, accountId: 'nequi', categoryId: 'alimentacion', date: '2026-12-07' },
+      { id: '4', type: 'transfer', amount: 200000, accountId: 'nequi', toAccountId: 'tc_nu', date: '2026-12-08' },
+    ];
+
+    assert.equal(filterExpensesForDashboard(txs, DEFAULT_ACCOUNTS, { monthKey: '2026-12', accountId: 'credit' }).length, 2);
+    assert.equal(filterExpensesForDashboard(txs, DEFAULT_ACCOUNTS, { monthKey: '2026-12', accountId: 'assets' }).length, 1);
+
+    const pmAll = calculatePaymentMethodBreakdown(txs, DEFAULT_ACCOUNTS, '2026-12');
+    assert.equal(pmAll.grandTotal, 200000);
+    assert.equal(pmAll.items[0].accountId, 'tc_bancolombia');
+    assert.equal(pmAll.items[0].percent, 60);
+    assert.equal(pmAll.items[1].accountId, 'nequi');
+    assert.equal(pmAll.items[2].accountId, 'tc_nu');
+
+    const catCredit = calculateCategoryBreakdown(txs, DEFAULT_CATEGORIES, '2026-12', 'expense', {
+      accountId: 'credit',
+      accounts: DEFAULT_ACCOUNTS,
+    });
+    assert.equal(catCredit.grandTotal, 150000);
+    assert.deepEqual(catCredit.items.map((i) => i.categoryId), ['mercado', 'alimentacion']);
+
+    const pmAlim = calculatePaymentMethodBreakdown(txs, DEFAULT_ACCOUNTS, '2026-12', { categoryId: 'alimentacion' });
+    assert.equal(pmAlim.grandTotal, 80000);
+    assert.deepEqual(pmAlim.items.map((i) => i.accountId), ['nequi', 'tc_nu']);
   });
 });
 
