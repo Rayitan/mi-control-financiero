@@ -133,7 +133,14 @@ export function renderDashboard(container, state) {
     `);
   }
 
-  const accountPills = state.accounts.map((acc) => {
+  const visibleAccounts = state.accounts.filter((a) => !a.hidden);
+  const stripColsClass = visibleAccounts.length === 1
+    ? 'cols-1'
+    : visibleAccounts.length === 3
+      ? 'cols-3'
+      : '';
+
+  const accountPills = visibleAccounts.map((acc) => {
     const bal = balances.byAccount[acc.id] ?? 0;
     return `
       <button type="button" class="account-pill" data-filter-account="${escapeHtml(acc.id)}">
@@ -174,7 +181,7 @@ export function renderDashboard(container, state) {
       </div>
       <div class="hero-balance amount" id="dash-total-balance">${escapeHtml(formatCOP(balances.totalBalance, { masked }))}</div>
       <p class="hero-net amount">${escapeHtml(netLabel)}: ${escapeHtml(formatCOP(Math.abs(comparison.current.net), { masked }))}</p>
-      <div class="accounts-strip">
+      <div class="accounts-strip ${stripColsClass}">
         ${accountPills}
       </div>
     </section>

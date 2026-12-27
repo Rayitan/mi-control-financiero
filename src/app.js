@@ -2,12 +2,14 @@ import {
   getState,
   initializeAppState,
   setActiveTab,
+  setStoragePersistence,
+  setSwUpdateWaiting,
   subscribe,
   togglePrivacyMode,
 } from './services/state.js';
+import { checkAndRequestStoragePersistence } from './services/storage-persistence.js';
 import { icon } from './ui/icons.js';
 import { openQuickAddSheet } from './ui/quick-add.js';
-import { showToast } from './ui/toast.js';
 import { renderBudget } from './ui/view-budget.js';
 import { renderDashboard } from './ui/view-dashboard.js';
 import { renderHistory } from './ui/view-history.js';
@@ -20,6 +22,10 @@ const TAB_TITLES = {
   ajustes: 'Ajustes',
 };
 
+let waitingWorker = null;
+let reloadingForUpdate = false;
+let updateDismissed = false;
+
 function applyTheme(theme) {
   const safeTheme = theme === 'light' || theme === 'dark' ? theme : 'system';
   document.documentElement.setAttribute('data-theme', safeTheme);
@@ -30,6 +36,14 @@ function applyTheme(theme) {
   if (metaTheme) {
     metaTheme.setAttribute('content', isDark ? '#0B0F14' : '#0D7C5F');
   }
+}
+
+function showUpdateBanner(worker) {
+  waitingWorker = worker || waitingWorker;
+  setSwUpdateWaiting(true);
+  if (updateDismissed) return;
+  const banner = document.getElementById('sw-update-banner');
+  if (banner) banner.hidden = false;
 }
 
 function renderChrome(state) {
@@ -88,6 +102,20 @@ function bindNavigation() {
     togglePrivacyMode();
   });
 
+  document.getElementById('btn-sw-update')?.addEventListener('click', () => {
+    if (waitingWorker) {
+      waitingWorker.postMessage({ type: 'SKIP_WAITING' });
+    } else {
+      window.location.reload();
+    }
+  });
+
+  document.getElementById('btn-sw-dismiss')?.addEventListener('click', () => {
+    updateDismissed = true;
+    const banner = document.getElementById('sw-update-banner');
+    if (banner) banner.hidden = true;
+  });
+
   window.addEventListener('online', () => renderChrome(getState()));
   window.addEventListener('offline', () => renderChrome(getState()));
 
@@ -114,22 +142,41 @@ function populateNavIcons() {
 
 function registerServiceWorker() {
   if (!('serviceWorker' in navigator)) return;
+
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (reloadingForUpdate) return;
+    if (waitingWorker) {
+      reloadingForUpdate = true;
+      window.location.reload();
+    }
+  });
+
   window.addEventListener('load', () => {
-    navigator.serviceWorker.register('./sw.js', { scope: './' })
+    navigator.serviceWorker.register('./sw.js', { scope: './', updateViaCache: 'none' })
       .then((reg) => {
+        if (reg.waiting && navigator.serviceWorker.controller) {
+          showUpdateBanner(reg.waiting);
+        }
+
         reg.addEventListener('updatefound', () => {
           const worker = reg.installing;
           if (!worker) return;
           worker.addEventListener('statechange', () => {
             if (worker.state === 'installed' && navigator.serviceWorker.controller) {
-              showToast('Nueva versión lista. Recarga para actualizar.', {
-                duration: 7000,
-                actionLabel: 'Recargar',
-                onAction: () => window.location.reload(),
-              });
+              updateDismissed = false;
+              showUpdateBanner(worker);
             }
           });
         });
+
+        // Promptly check for updates when user returns to the app or regains connectivity
+        const checkUpdate = () => {
+          if (navigator.onLine) reg.update().catch(() => {});
+        };
+        document.addEventListener('visibilitychange', () => {
+          if (document.visibilityState === 'visible') checkUpdate();
+        });
+        window.addEventListener('online', checkUpdate);
       })
       .catch((err) => {
         console.warn('Service Worker no registrado:', err);
@@ -150,6 +197,8 @@ async function boot() {
 
   try {
     await initializeAppState();
+    const persistInfo = await checkAndRequestStoragePersistence();
+    setStoragePersistence(persistInfo);
   } catch (err) {
     console.error('Error inicializando Mis Finanzas:', err);
     const mainEl = document.getElementById('app-main');

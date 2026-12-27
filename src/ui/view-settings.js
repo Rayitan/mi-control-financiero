@@ -1,15 +1,33 @@
+import {
+  ACCOUNT_COLORS,
+  ACCOUNT_ICONS,
+  APP_VERSION,
+  CATEGORY_COLORS,
+  CATEGORY_ICONS,
+} from '../core/constants.js';
 import { formatDateTimeColombia, getTodayColombia } from '../core/colombia-time.js';
 import { exportTransactionsToCSV, parseTransactionsFromCSV } from '../core/csv.js';
 import { formatCOP, formatInputDigitsCOP, parseSignedCOPInput } from '../core/currency.js';
 import { validateBackupPayload } from '../core/validation.js';
 import {
+  checkAndRequestStoragePersistence,
+  formatStorageStatus,
+} from '../services/storage-persistence.js';
+import {
+  createAccount,
+  createCategory,
   deleteLearnedRule,
   getMaps,
+  getState,
   performBackupExport,
   performBackupImport,
   performCSVImport,
   resetAllData,
-  updateAccountInitialBalance,
+  setStoragePersistence,
+  toggleAccountHidden,
+  toggleCategoryHidden,
+  updateAccount,
+  updateCategory,
   updateSettings,
 } from '../services/state.js';
 import { downloadTextFile, readFileAsText } from './file-utils.js';
@@ -17,36 +35,219 @@ import { escapeHtml, icon } from './icons.js';
 import { confirmDialog, openSheet } from './sheet.js';
 import { showToast } from './toast.js';
 
-function openInitialBalanceSheet(account) {
-  const initialVal = Math.round(Number(account.initialBalance) || 0);
+let categoryMgmtType = 'expense';
+
+function openAccountSheet(existing = null) {
+  const isEditing = Boolean(existing);
+  let selectedColor = existing?.color || ACCOUNT_COLORS[0];
+  let selectedIcon = existing?.icon || 'wallet';
+  const initialVal = Math.round(Number(existing?.initialBalance) || 0);
+
   const sheet = openSheet({
-    title: `Saldo inicial: ${account.name}`,
-    subtitle: 'Usa este valor para cuadrar tu saldo real al empezar a usar la app',
-    content: `
-      <form id="init-bal-form" class="form-stack">
-        <div class="field">
-          <label class="field-label" for="ib-amount">Saldo inicial (COP, admite negativo)</label>
-          <input id="ib-amount" type="text" inputmode="text" value="${escapeHtml(initialVal < 0 ? '-' + formatInputDigitsCOP(String(Math.abs(initialVal))) : formatInputDigitsCOP(String(initialVal)))}" placeholder="0" />
-        </div>
-        <p class="field-error" id="ib-error" hidden></p>
-        <button type="submit" class="btn btn-primary btn-block">Guardar saldo inicial</button>
-      </form>
-    `,
+    id: 'account-sheet',
+    title: isEditing ? `Editar cuenta: ${existing.name}` : 'Nueva cuenta',
+    subtitle: isEditing ? 'Renombra, cambia color, saldo inicial u oculta la cuenta' : 'Crea una cuenta adicional (ej: Bancolombia, Nu, PayPal)',
+    content: '',
   });
 
-  sheet.bodyEl.querySelector('#init-bal-form')?.addEventListener('submit', async (e) => {
-    e.preventDefault();
-    const errEl = sheet.bodyEl.querySelector('#ib-error');
-    const raw = sheet.bodyEl.querySelector('#ib-amount').value.trim();
-    const parsed = raw === '' ? 0 : parseSignedCOPInput(raw);
-    if (Number.isNaN(parsed)) {
-      errEl.textContent = 'Ingresa un número entero válido (ej: 250.000 o -50.000).';
+  const renderForm = () => {
+    sheet.bodyEl.innerHTML = `
+      <form id="account-form" class="form-stack">
+        <div class="field">
+          <label class="field-label" for="af-name">Nombre</label>
+          <input id="af-name" type="text" maxlength="32" placeholder="Ej: Nu, Bancolombia, Ahorros" value="${escapeHtml(existing?.name || '')}" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="af-balance">Saldo inicial (COP, admite negativo)</label>
+          <input id="af-balance" type="text" inputmode="text" placeholder="0" value="${escapeHtml(initialVal < 0 ? '-' + formatInputDigitsCOP(String(Math.abs(initialVal))) : formatInputDigitsCOP(String(initialVal)))}" />
+        </div>
+        <div class="field">
+          <span class="field-label">Color</span>
+          <div class="swatch-row">
+            ${ACCOUNT_COLORS.map((c) => `
+              <button type="button" class="swatch-btn ${selectedColor === c ? 'is-selected' : ''}" style="background:${c}" data-acc-color="${c}" aria-label="Color ${c}"></button>
+            `).join('')}
+          </div>
+        </div>
+        <div class="field">
+          <span class="field-label">Ícono</span>
+          <div class="icon-picker-row">
+            ${ACCOUNT_ICONS.map((ic) => `
+              <button type="button" class="icon-pick-btn ${selectedIcon === ic.id ? 'is-selected' : ''}" data-acc-icon="${ic.id}">
+                ${icon(ic.id, { size: 18 })}
+                <span>${escapeHtml(ic.label)}</span>
+              </button>
+            `).join('')}
+          </div>
+        </div>
+        <p class="field-error" id="af-error" hidden></p>
+        <button type="submit" class="btn btn-primary btn-block mt-2" id="af-save-btn">
+          ${isEditing ? 'Guardar cambios' : 'Crear cuenta'}
+        </button>
+        ${isEditing ? `
+          <button type="button" class="btn ${existing.hidden ? 'btn-soft' : 'btn-secondary'} btn-block" id="af-toggle-hidden">
+            ${icon(existing.hidden ? 'eye' : 'eye-off', { size: 17 })}
+            <span>${existing.hidden ? 'Mostrar cuenta' : 'Ocultar cuenta'}</span>
+          </button>
+        ` : ''}
+      </form>
+    `;
+
+    sheet.bodyEl.querySelectorAll('[data-acc-color]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        selectedColor = btn.getAttribute('data-acc-color');
+        sheet.bodyEl.querySelectorAll('[data-acc-color]').forEach((el) => {
+          el.classList.toggle('is-selected', el === btn);
+        });
+      });
+    });
+
+    sheet.bodyEl.querySelectorAll('[data-acc-icon]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        selectedIcon = btn.getAttribute('data-acc-icon');
+        sheet.bodyEl.querySelectorAll('[data-acc-icon]').forEach((el) => {
+          el.classList.toggle('is-selected', el === btn);
+        });
+      });
+    });
+
+    sheet.bodyEl.querySelector('#af-toggle-hidden')?.addEventListener('click', async () => {
+      const errEl = sheet.bodyEl.querySelector('#af-error');
+      const res = await toggleAccountHidden(existing.id);
+      if (res.status === 'saved') {
+        sheet.close({ silent: true });
+        showToast(res.account.hidden ? 'Cuenta ocultada' : 'Cuenta visible otra vez', { type: 'success' });
+      } else {
+        errEl.textContent = res.errors?.[0] || 'No se pudo cambiar la visibilidad.';
+        errEl.hidden = false;
+      }
+    });
+
+    sheet.bodyEl.querySelector('#account-form')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const errEl = sheet.bodyEl.querySelector('#af-error');
+      const nameVal = sheet.bodyEl.querySelector('#af-name').value.trim();
+      const balRaw = sheet.bodyEl.querySelector('#af-balance').value.trim();
+      const parsedBal = balRaw === '' ? 0 : parseSignedCOPInput(balRaw);
+      if (Number.isNaN(parsedBal)) {
+        errEl.textContent = 'Ingresa un saldo inicial entero válido (ej: 250.000 o -50.000).';
+        errEl.hidden = false;
+        return;
+      }
+
+      const res = isEditing
+        ? await updateAccount(existing.id, { name: nameVal, color: selectedColor, icon: selectedIcon, initialBalance: parsedBal })
+        : await createAccount({ name: nameVal, color: selectedColor, icon: selectedIcon, initialBalance: parsedBal });
+
+      if (res.status === 'saved') {
+        sheet.close({ silent: true });
+        showToast(isEditing ? 'Cuenta actualizada' : 'Cuenta creada', { type: 'success' });
+      } else {
+        errEl.textContent = res.errors?.[0] || 'Revisa los datos de la cuenta.';
+        errEl.hidden = false;
+      }
+    });
+  };
+
+  renderForm();
+}
+
+function openCategorySheet(type, existing = null) {
+  const isEditing = Boolean(existing);
+  const catType = existing?.type || type || 'expense';
+  let selectedColor = existing?.color || CATEGORY_COLORS[0];
+  let selectedIcon = existing?.icon || (catType === 'income' ? 'coins' : 'tag');
+
+  const sheet = openSheet({
+    id: 'category-sheet',
+    title: isEditing ? `Editar categoría: ${existing.name}` : 'Nueva categoría',
+    subtitle: catType === 'income' ? 'Categoría de ingreso' : 'Categoría de gasto',
+    content: '',
+  });
+
+  sheet.bodyEl.innerHTML = `
+    <form id="category-form" class="form-stack">
+      <div class="field">
+        <label class="field-label" for="cf-name">Nombre</label>
+        <input id="cf-name" type="text" maxlength="32" placeholder="Ej: Mascotas, Suscripciones" value="${escapeHtml(existing?.name || '')}" />
+      </div>
+      <div class="field">
+        <span class="field-label">Color</span>
+        <div class="swatch-row">
+          ${CATEGORY_COLORS.map((c) => `
+            <button type="button" class="swatch-btn ${selectedColor === c ? 'is-selected' : ''}" style="background:${c}" data-cat-color="${c}" aria-label="Color ${c}"></button>
+          `).join('')}
+        </div>
+      </div>
+      <div class="field">
+        <span class="field-label">Ícono</span>
+        <div class="icon-picker-row">
+          ${CATEGORY_ICONS.map((ic) => `
+            <button type="button" class="icon-pick-btn ${selectedIcon === ic.id ? 'is-selected' : ''}" data-cat-icon="${ic.id}">
+              ${icon(ic.id, { size: 17 })}
+              <span>${escapeHtml(ic.label)}</span>
+            </button>
+          `).join('')}
+        </div>
+      </div>
+      <p class="field-error" id="cf-error" hidden></p>
+      <button type="submit" class="btn btn-primary btn-block mt-2" id="cf-save-btn">
+        ${isEditing ? 'Guardar cambios' : 'Crear categoría'}
+      </button>
+      ${isEditing ? `
+        <button type="button" class="btn ${existing.hidden ? 'btn-soft' : 'btn-secondary'} btn-block" id="cf-toggle-hidden">
+          ${icon(existing.hidden ? 'eye' : 'eye-off', { size: 17 })}
+          <span>${existing.hidden ? 'Mostrar categoría' : 'Ocultar categoría'}</span>
+        </button>
+      ` : ''}
+    </form>
+  `;
+
+  sheet.bodyEl.querySelectorAll('[data-cat-color]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      selectedColor = btn.getAttribute('data-cat-color');
+      sheet.bodyEl.querySelectorAll('[data-cat-color]').forEach((el) => {
+        el.classList.toggle('is-selected', el === btn);
+      });
+    });
+  });
+
+  sheet.bodyEl.querySelectorAll('[data-cat-icon]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      selectedIcon = btn.getAttribute('data-cat-icon');
+      sheet.bodyEl.querySelectorAll('[data-cat-icon]').forEach((el) => {
+        el.classList.toggle('is-selected', el === btn);
+      });
+    });
+  });
+
+  sheet.bodyEl.querySelector('#cf-toggle-hidden')?.addEventListener('click', async () => {
+    const errEl = sheet.bodyEl.querySelector('#cf-error');
+    const res = await toggleCategoryHidden(existing.id);
+    if (res.status === 'saved') {
+      sheet.close({ silent: true });
+      showToast(res.category.hidden ? 'Categoría ocultada' : 'Categoría visible otra vez', { type: 'success' });
+    } else {
+      errEl.textContent = res.errors?.[0] || 'No se pudo cambiar la visibilidad.';
       errEl.hidden = false;
-      return;
     }
-    await updateAccountInitialBalance(account.id, parsed);
-    sheet.close({ silent: true });
-    showToast('Saldo inicial actualizado', { type: 'success' });
+  });
+
+  sheet.bodyEl.querySelector('#category-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const errEl = sheet.bodyEl.querySelector('#cf-error');
+    const nameVal = sheet.bodyEl.querySelector('#cf-name').value.trim();
+    const res = isEditing
+      ? await updateCategory(existing.id, { name: nameVal, color: selectedColor, icon: selectedIcon })
+      : await createCategory({ name: nameVal, type: catType, color: selectedColor, icon: selectedIcon });
+
+    if (res.status === 'saved') {
+      sheet.close({ silent: true });
+      showToast(isEditing ? 'Categoría actualizada' : 'Categoría creada', { type: 'success' });
+    } else {
+      errEl.textContent = res.errors?.[0] || 'Revisa los datos de la categoría.';
+      errEl.hidden = false;
+    }
   });
 }
 
@@ -95,16 +296,34 @@ function openBackupImportSheet(payload, summary) {
 export function renderSettings(container, state) {
   const masked = Boolean(state.settings.privacyMode);
   const { categoriesMap } = getMaps();
+  const visibleAccounts = state.accounts.filter((a) => !a.hidden);
   const swReady = typeof navigator !== 'undefined' && 'serviceWorker' in navigator && Boolean(navigator.serviceWorker.controller);
   const online = typeof navigator !== 'undefined' ? navigator.onLine : true;
+  const persistUi = formatStorageStatus(state.storagePersistence);
 
-  const accountBalanceRows = state.accounts.map((acc) => `
-    <button type="button" class="settings-row" style="width:100%;text-align:left;" data-init-acc="${escapeHtml(acc.id)}">
+  const accountRows = state.accounts.map((acc) => `
+    <button type="button" class="settings-row settings-row-btn ${acc.hidden ? 'is-hidden-item' : ''}" data-edit-acc="${escapeHtml(acc.id)}">
+      <span class="tx-icon" style="width:34px;height:34px;border-radius:11px;background:${escapeHtml(acc.color)}1C;color:${escapeHtml(acc.color)}">
+        ${icon(acc.icon || 'wallet', { size: 17 })}
+      </span>
       <div class="settings-row-info">
-        <div class="settings-row-title">${escapeHtml(acc.name)}</div>
-        <div class="settings-row-sub">Saldo inicial configurado</div>
+        <div class="settings-row-title">${escapeHtml(acc.name)} ${acc.hidden ? '<span class="badge badge-muted">Oculta</span>' : ''}</div>
+        <div class="settings-row-sub amount">Saldo inicial: ${escapeHtml(formatCOP(acc.initialBalance || 0, { masked }))}</div>
       </div>
-      <span class="amount fw-700">${escapeHtml(formatCOP(acc.initialBalance || 0, { masked }))}</span>
+      ${icon('chevron-right', { size: 17 })}
+    </button>
+  `).join('');
+
+  const filteredCats = state.categories.filter((c) => c.type === categoryMgmtType);
+  const categoryRows = filteredCats.map((cat) => `
+    <button type="button" class="settings-row settings-row-btn ${cat.hidden ? 'is-hidden-item' : ''}" data-edit-cat="${escapeHtml(cat.id)}">
+      <span class="tx-icon" style="width:34px;height:34px;border-radius:11px;background:${escapeHtml(cat.color)}1C;color:${escapeHtml(cat.color)}">
+        ${icon(cat.icon || 'tag', { size: 17 })}
+      </span>
+      <div class="settings-row-info">
+        <div class="settings-row-title">${escapeHtml(cat.name)} ${cat.hidden ? '<span class="badge badge-muted">Oculta</span>' : ''}</div>
+        <div class="settings-row-sub">${cat.type === 'income' ? 'Ingreso' : 'Gasto'}</div>
+      </div>
       ${icon('chevron-right', { size: 17 })}
     </button>
   `).join('');
@@ -150,15 +369,30 @@ export function renderSettings(container, state) {
         <div class="field">
           <label class="field-label" for="set-default-acc">Cuenta predeterminada</label>
           <select id="set-default-acc">
-            ${state.accounts.map((a) => `<option value="${escapeHtml(a.id)}" ${state.settings.defaultAccountId === a.id ? 'selected' : ''}>${escapeHtml(a.name)}</option>`).join('')}
+            ${visibleAccounts.map((a) => `<option value="${escapeHtml(a.id)}" ${state.settings.defaultAccountId === a.id ? 'selected' : ''}>${escapeHtml(a.name)}</option>`).join('')}
           </select>
         </div>
       </div>
     </div>
 
     <div>
-      <p class="section-label">Saldos iniciales</p>
-      <div class="settings-group">${accountBalanceRows}</div>
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;">
+        <p class="section-label" style="margin:0;">Cuentas (${state.accounts.length})</p>
+        <button type="button" class="btn btn-soft btn-sm" id="btn-add-account">${icon('plus', { size: 15 })}<span>Nueva</span></button>
+      </div>
+      <div class="settings-group" id="settings-accounts-list">${accountRows}</div>
+    </div>
+
+    <div>
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;">
+        <p class="section-label" style="margin:0;">Categorías (${filteredCats.length})</p>
+        <button type="button" class="btn btn-soft btn-sm" id="btn-add-category">${icon('plus', { size: 15 })}<span>Nueva</span></button>
+      </div>
+      <div class="segmented cols-2 mb-2">
+        <button type="button" class="seg-btn ${categoryMgmtType === 'expense' ? 'is-active' : ''}" data-cat-mgmt-type="expense">Gastos</button>
+        <button type="button" class="seg-btn ${categoryMgmtType === 'income' ? 'is-active' : ''}" data-cat-mgmt-type="income">Ingresos</button>
+      </div>
+      <div class="settings-group" id="settings-categories-list">${categoryRows}</div>
     </div>
 
     <div>
@@ -223,12 +457,28 @@ export function renderSettings(container, state) {
           </div>
           <span class="badge badge-ok">Solo local</span>
         </div>
+        <div class="settings-row" id="settings-storage-persistence" style="flex-wrap:wrap;">
+          <div class="settings-row-info">
+            <div class="settings-row-title">Persistencia del navegador</div>
+            <div class="settings-row-sub">${escapeHtml(persistUi.detailText)}</div>
+          </div>
+          <span class="badge ${persistUi.badgeClass}" id="storage-persist-badge">${escapeHtml(persistUi.badgeText)}</span>
+          ${state.storagePersistence.status === 'not_persisted' ? `
+            <button type="button" class="btn btn-soft btn-sm btn-block" id="btn-request-persist">Solicitar protección</button>
+          ` : ''}
+        </div>
         <div class="settings-row">
           <div class="settings-row-info">
             <div class="settings-row-title">Modo sin internet (PWA)</div>
-            <div class="settings-row-sub">${swReady ? 'Activa y lista sin conexión' : 'Registrando caché local'} · ${online ? 'En línea' : 'Sin conexión'}</div>
+            <div class="settings-row-sub">v${escapeHtml(APP_VERSION)} · ${swReady ? 'Activa y lista sin conexión' : 'Registrando caché local'} · ${online ? 'En línea' : 'Sin conexión'}</div>
           </div>
           <span class="badge ${swReady ? 'badge-ok' : 'badge-muted'}">${swReady ? 'Lista' : 'Iniciando'}</span>
+        </div>
+        <div class="settings-row">
+          <button type="button" class="btn btn-secondary btn-sm btn-block" id="btn-check-update">
+            ${icon('repeat', { size: 16 })}
+            <span>Buscar actualización</span>
+          </button>
         </div>
         <div class="settings-row">
           <button type="button" class="btn btn-danger-soft btn-block" id="btn-reset-all">
@@ -261,11 +511,61 @@ export function renderSettings(container, state) {
     showToast('Recordatorio actualizado');
   });
 
-  container.querySelectorAll('[data-init-acc]').forEach((btn) => {
+  // Accounts management
+  container.querySelector('#btn-add-account')?.addEventListener('click', () => openAccountSheet(null));
+  container.querySelectorAll('[data-edit-acc]').forEach((btn) => {
     btn.addEventListener('click', () => {
-      const acc = state.accounts.find((a) => a.id === btn.getAttribute('data-init-acc'));
-      if (acc) openInitialBalanceSheet(acc);
+      const acc = state.accounts.find((a) => a.id === btn.getAttribute('data-edit-acc'));
+      if (acc) openAccountSheet(acc);
     });
+  });
+
+  // Categories management
+  container.querySelectorAll('[data-cat-mgmt-type]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      categoryMgmtType = btn.getAttribute('data-cat-mgmt-type');
+      renderSettings(container, getState());
+    });
+  });
+  container.querySelector('#btn-add-category')?.addEventListener('click', () => openCategorySheet(categoryMgmtType, null));
+  container.querySelectorAll('[data-edit-cat]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const cat = state.categories.find((c) => c.id === btn.getAttribute('data-edit-cat'));
+      if (cat) openCategorySheet(cat.type, cat);
+    });
+  });
+
+  // Persistence re-request
+  container.querySelector('#btn-request-persist')?.addEventListener('click', async () => {
+    const info = await checkAndRequestStoragePersistence();
+    setStoragePersistence(info);
+    showToast(
+      info.persisted ? 'Almacenamiento protegido activado' : 'El navegador mantuvo modo estándar',
+      { type: info.persisted ? 'success' : 'info' }
+    );
+  });
+
+  // Manual SW update check
+  container.querySelector('#btn-check-update')?.addEventListener('click', async () => {
+    if (!('serviceWorker' in navigator)) {
+      showToast('Este navegador no usa Service Worker');
+      return;
+    }
+    try {
+      const reg = await navigator.serviceWorker.getRegistration('./');
+      if (!reg) {
+        showToast('Caché sin conexión aún registrándose');
+        return;
+      }
+      await reg.update();
+      if (reg.waiting) {
+        showToast('Hay una actualización lista arriba: toca "Actualizar"', { type: 'success' });
+      } else {
+        showToast('Ya tienes la versión más reciente');
+      }
+    } catch {
+      showToast('Sin conexión para comprobar actualizaciones', { type: 'error' });
+    }
   });
 
   // JSON Export

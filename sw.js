@@ -1,4 +1,5 @@
-const CACHE_NAME = 'mis-finanzas-v1';
+const CACHE_VERSION = 'v2';
+const CACHE_NAME = `mis-finanzas-${CACHE_VERSION}`;
 
 const PRECACHE_ASSETS = [
   './',
@@ -26,6 +27,7 @@ const PRECACHE_ASSETS = [
   './src/db/repository.js',
   './src/services/state.js',
   './src/services/speech.js',
+  './src/services/storage-persistence.js',
   './src/ui/icons.js',
   './src/ui/toast.js',
   './src/ui/sheet.js',
@@ -39,12 +41,27 @@ const PRECACHE_ASSETS = [
   './src/ui/view-settings.js',
 ];
 
+function isAppShellOrCode(url) {
+  const path = url.pathname;
+  return (
+    path.endsWith('/')
+    || path.endsWith('.html')
+    || path.endsWith('.js')
+    || path.endsWith('.css')
+    || path.endsWith('.webmanifest')
+  );
+}
+
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches.open(CACHE_NAME)
-      .then((cache) => cache.addAll(PRECACHE_ASSETS))
-      .then(() => self.skipWaiting())
+    caches.open(CACHE_NAME).then((cache) => cache.addAll(PRECACHE_ASSETS))
   );
+});
+
+self.addEventListener('message', (event) => {
+  if (event.data && event.data.type === 'SKIP_WAITING') {
+    self.skipWaiting();
+  }
 });
 
 self.addEventListener('activate', (event) => {
@@ -66,36 +83,41 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(request.url);
   if (url.origin !== self.location.origin) return;
 
-  if (request.mode === 'navigate') {
+  // Network-first for navigation and app code (HTML/JS/CSS/manifest) so releases arrive promptly
+  if (request.mode === 'navigate' || isAppShellOrCode(url)) {
     event.respondWith(
-      caches.match('./index.html').then((cached) => {
-        if (cached) {
-          // Serve cached shell immediately and update in background when online
-          fetch(request)
-            .then((response) => {
-              if (response && response.ok) {
-                caches.open(CACHE_NAME).then((cache) => cache.put('./index.html', response.clone()));
-              }
-            })
-            .catch(() => {});
-          return cached;
-        }
-        return fetch(request).catch(() => caches.match('./index.html'));
-      })
+      fetch(request, { cache: 'no-cache' })
+        .then((response) => {
+          if (response && response.ok && response.type === 'basic') {
+            const copy = response.clone();
+            const cacheKey = request.mode === 'navigate' ? './index.html' : request;
+            caches.open(CACHE_NAME).then((cache) => cache.put(cacheKey, copy));
+          }
+          return response;
+        })
+        .catch(() => {
+          if (request.mode === 'navigate') {
+            return caches.match('./index.html');
+          }
+          return caches.match(request);
+        })
     );
     return;
   }
 
+  // Cache-first with background refresh for static images/icons
   event.respondWith(
     caches.match(request).then((cached) => {
-      if (cached) return cached;
-      return fetch(request).then((response) => {
-        if (response && response.ok && response.type === 'basic') {
-          const copy = response.clone();
-          caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
-        }
-        return response;
-      });
+      const networkFetch = fetch(request)
+        .then((response) => {
+          if (response && response.ok && response.type === 'basic') {
+            const copy = response.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
+          }
+          return response;
+        })
+        .catch(() => cached);
+      return cached || networkFetch;
     })
   );
 });

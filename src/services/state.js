@@ -2,7 +2,15 @@ import { DEFAULT_SETTINGS, TRANSFER_CATEGORY_ID } from '../core/constants.js';
 import { addDays, getColombiaISO, getCurrentMonthColombia, getTodayColombia } from '../core/colombia-time.js';
 import { buildLearnedRules } from '../core/learning.js';
 import { getRecurringDueInfo } from '../core/calculations.js';
-import { findPotentialDuplicate, validateBudget, validateGoal, validateRecurring, validateTransaction } from '../core/validation.js';
+import {
+  findPotentialDuplicate,
+  validateAccount,
+  validateBudget,
+  validateCategory,
+  validateGoal,
+  validateRecurring,
+  validateTransaction,
+} from '../core/validation.js';
 import {
   clearAllUserData,
   deleteBudgetRecord,
@@ -16,6 +24,7 @@ import {
   initRepository,
   saveAccountRecord,
   saveBudgetRecord,
+  saveCategoryRecord,
   saveGoalRecord,
   saveLearnedRulesBatch,
   saveRecurringRecord,
@@ -62,6 +71,14 @@ let state = {
   recurring: [],
   learnedRules: [],
   settings: { ...DEFAULT_SETTINGS },
+  storagePersistence: {
+    supported: false,
+    persisted: false,
+    status: 'checking',
+    usageBytes: null,
+    quotaBytes: null,
+  },
+  swUpdateWaiting: false,
 };
 
 function notify(reason = 'update') {
@@ -88,6 +105,25 @@ export function getMaps() {
     accountsMap: Object.fromEntries(state.accounts.map((a) => [a.id, a])),
     categoriesMap: Object.fromEntries(state.categories.map((c) => [c.id, c])),
   };
+}
+
+export function getVisibleAccounts(accounts = state.accounts) {
+  return accounts.filter((a) => !a.hidden);
+}
+
+export function getVisibleCategories(type = null, categories = state.categories) {
+  return categories.filter((c) => !c.hidden && (!type || c.type === type));
+}
+
+export function setStoragePersistence(info) {
+  state = { ...state, storagePersistence: { ...state.storagePersistence, ...info } };
+  notify('storagePersistence');
+}
+
+export function setSwUpdateWaiting(flag) {
+  if (state.swUpdateWaiting === Boolean(flag)) return;
+  state = { ...state, swUpdateWaiting: Boolean(flag) };
+  notify('swUpdate');
 }
 
 export async function initializeAppState() {
@@ -166,6 +202,169 @@ export async function updateAccountInitialBalance(accountId, initialBalance) {
   };
   notify('accounts');
   return updated;
+}
+
+export async function createAccount({ name, color = '#0F8A5F', icon = 'wallet', initialBalance = 0 } = {}) {
+  const clean = {
+    name: String(name || '').trim(),
+    color: String(color || '#0F8A5F'),
+    icon: String(icon || 'wallet'),
+    initialBalance: Math.round(Number(initialBalance ?? 0)),
+  };
+  const v = validateAccount(clean, state.accounts);
+  if (!v.valid) return { status: 'invalid', errors: v.errors };
+
+  const maxOrder = Math.max(0, ...state.accounts.map((a) => Number(a.order) || 0));
+  const record = {
+    ...clean,
+    id: createId('acc'),
+    order: maxOrder + 1,
+    hidden: false,
+  };
+  await saveAccountRecord(record);
+  state = { ...state, accounts: [...state.accounts, record] };
+  notify('accounts');
+  return { status: 'saved', account: record };
+}
+
+export async function updateAccount(accountId, { name, color, icon, initialBalance } = {}) {
+  const existing = state.accounts.find((a) => a.id === accountId);
+  if (!existing) return { status: 'invalid', errors: ['Cuenta no encontrada.'] };
+  const clean = {
+    name: name !== undefined ? String(name).trim() : existing.name,
+    color: color !== undefined ? String(color) : existing.color,
+    icon: icon !== undefined ? String(icon) : existing.icon,
+    initialBalance: initialBalance !== undefined ? Math.round(Number(initialBalance)) : (existing.initialBalance || 0),
+  };
+  const v = validateAccount(clean, state.accounts, { editingId: accountId });
+  if (!v.valid) return { status: 'invalid', errors: v.errors };
+
+  const updated = { ...existing, ...clean };
+  await saveAccountRecord(updated);
+  state = {
+    ...state,
+    accounts: state.accounts.map((a) => (a.id === accountId ? updated : a)),
+  };
+  notify('accounts');
+  return { status: 'saved', account: updated };
+}
+
+export async function toggleAccountHidden(accountId) {
+  const existing = state.accounts.find((a) => a.id === accountId);
+  if (!existing) return { status: 'invalid', errors: ['Cuenta no encontrada.'] };
+
+  const nextHidden = !existing.hidden;
+  if (nextHidden) {
+    const remainingVisible = state.accounts.filter((a) => a.id !== accountId && !a.hidden);
+    if (remainingVisible.length === 0) {
+      return { status: 'invalid', errors: ['Debes mantener al menos una cuenta visible.'] };
+    }
+  }
+
+  const updated = { ...existing, hidden: nextHidden };
+  await saveAccountRecord(updated);
+  const nextAccounts = state.accounts.map((a) => (a.id === accountId ? updated : a));
+
+  let nextSettings = state.settings;
+  if (nextHidden) {
+    const fallbackAcc = nextAccounts.find((a) => !a.hidden);
+    const patch = {};
+    if (state.settings.defaultAccountId === accountId && fallbackAcc) patch.defaultAccountId = fallbackAcc.id;
+    if (state.settings.lastUsedAccountId === accountId && fallbackAcc) patch.lastUsedAccountId = fallbackAcc.id;
+    if (Object.keys(patch).length > 0) {
+      nextSettings = { ...state.settings, ...patch, id: DEFAULT_SETTINGS.id };
+      await saveSettingsRecord(nextSettings);
+    }
+  }
+
+  state = { ...state, accounts: nextAccounts, settings: nextSettings };
+  notify('accounts');
+  return { status: 'saved', account: updated };
+}
+
+export async function createCategory({ name, type = 'expense', color = '#64748B', icon = 'tag' } = {}) {
+  const clean = {
+    name: String(name || '').trim(),
+    type,
+    color: String(color || '#64748B'),
+    icon: String(icon || 'tag'),
+  };
+  const v = validateCategory(clean, state.categories);
+  if (!v.valid) return { status: 'invalid', errors: v.errors };
+
+  const sameType = state.categories.filter((c) => c.type === type);
+  const maxOrder = Math.max(0, ...sameType.map((c) => Number(c.order) || 0));
+  const record = {
+    ...clean,
+    id: createId('cat'),
+    order: maxOrder + 1,
+    hidden: false,
+  };
+  await saveCategoryRecord(record);
+  state = { ...state, categories: [...state.categories, record] };
+  notify('categories');
+  return { status: 'saved', category: record };
+}
+
+export async function updateCategory(categoryId, { name, color, icon } = {}) {
+  const existing = state.categories.find((c) => c.id === categoryId);
+  if (!existing) return { status: 'invalid', errors: ['Categoría no encontrada.'] };
+  const clean = {
+    name: name !== undefined ? String(name).trim() : existing.name,
+    type: existing.type,
+    color: color !== undefined ? String(color) : existing.color,
+    icon: icon !== undefined ? String(icon) : existing.icon,
+  };
+  const v = validateCategory(clean, state.categories, { editingId: categoryId });
+  if (!v.valid) return { status: 'invalid', errors: v.errors };
+
+  const updated = { ...existing, ...clean };
+  await saveCategoryRecord(updated);
+  state = {
+    ...state,
+    categories: state.categories.map((c) => (c.id === categoryId ? updated : c)),
+  };
+  notify('categories');
+  return { status: 'saved', category: updated };
+}
+
+export async function toggleCategoryHidden(categoryId) {
+  const existing = state.categories.find((c) => c.id === categoryId);
+  if (!existing) return { status: 'invalid', errors: ['Categoría no encontrada.'] };
+
+  const nextHidden = !existing.hidden;
+  if (nextHidden) {
+    const remainingVisible = state.categories.filter(
+      (c) => c.id !== categoryId && c.type === existing.type && !c.hidden
+    );
+    if (remainingVisible.length === 0) {
+      return { status: 'invalid', errors: ['Debes mantener al menos una categoría visible de este tipo.'] };
+    }
+  }
+
+  const updated = { ...existing, hidden: nextHidden };
+  await saveCategoryRecord(updated);
+  const nextCategories = state.categories.map((c) => (c.id === categoryId ? updated : c));
+
+  let nextSettings = state.settings;
+  if (nextHidden) {
+    const fallbackCat = nextCategories.find((c) => c.type === existing.type && !c.hidden);
+    const patch = {};
+    if (existing.type === 'expense' && state.settings.lastUsedExpenseCategoryId === categoryId && fallbackCat) {
+      patch.lastUsedExpenseCategoryId = fallbackCat.id;
+    }
+    if (existing.type === 'income' && state.settings.lastUsedIncomeCategoryId === categoryId && fallbackCat) {
+      patch.lastUsedIncomeCategoryId = fallbackCat.id;
+    }
+    if (Object.keys(patch).length > 0) {
+      nextSettings = { ...state.settings, ...patch, id: DEFAULT_SETTINGS.id };
+      await saveSettingsRecord(nextSettings);
+    }
+  }
+
+  state = { ...state, categories: nextCategories, settings: nextSettings };
+  notify('categories');
+  return { status: 'saved', category: updated };
 }
 
 /**
