@@ -210,3 +210,60 @@ export function renderSixMonthChart(container, series, { masked = false } = {}) 
 
   paint();
 }
+
+/**
+ * Interactive horizontal bar breakdown of monthly expenses by payment method (account or credit card).
+ */
+export function renderPaymentMethodBreakdown(
+  container,
+  breakdown,
+  { masked = false, onSelectAccount = null } = {}
+) {
+  if (!breakdown || breakdown.grandTotal <= 0 || breakdown.items.length === 0) {
+    container.innerHTML = `
+      <div class="empty-state" style="padding: 18px 12px;">
+        <p class="empty-desc">Sin gastos para mostrar por medio de pago con los filtros actuales.</p>
+      </div>
+    `;
+    return;
+  }
+
+  const maxTotal = Math.max(1, ...breakdown.items.map((item) => item.total));
+
+  const rowsMarkup = breakdown.items.map((item) => {
+    const widthPct = Math.max(3, Math.round((item.total / maxTotal) * 100));
+    const kindBadge = item.kind === 'credit'
+      ? '<span class="badge badge-warning pm-kind-badge">Tarjeta</span>'
+      : '';
+    const countLabel = item.count === 1 ? '1 mov.' : `${item.count} movs.`;
+    return `
+      <button type="button" class="pm-row" data-pm-account="${escapeHtml(item.accountId)}">
+        <div class="pm-row-top">
+          <span class="pm-row-left">
+            <span class="legend-swatch" style="background:${escapeHtml(item.color)}"></span>
+            <span class="pm-row-name">${escapeHtml(item.name)}</span>
+            ${kindBadge}
+          </span>
+          <span class="pm-row-right">
+            <span class="fw-700 amount">${escapeHtml(formatCOP(item.total, { masked }))}</span>
+            <span class="legend-pct num">${item.percent}%</span>
+          </span>
+        </div>
+        <div class="pm-bar-track">
+          <div class="pm-bar-fill" style="width:${widthPct}%;background:${escapeHtml(item.color)}"></div>
+        </div>
+        <div class="pm-row-sub">${escapeHtml(countLabel)}</div>
+      </button>
+    `;
+  }).join('');
+
+  container.innerHTML = `<div class="pm-breakdown-list">${rowsMarkup}</div>`;
+
+  if (typeof onSelectAccount === 'function') {
+    container.querySelectorAll('[data-pm-account]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        onSelectAccount(btn.getAttribute('data-pm-account'));
+      });
+    });
+  }
+}

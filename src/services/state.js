@@ -63,6 +63,10 @@ let state = {
     dateFrom: '',
     dateTo: '',
   },
+  dashboardFilters: {
+    accountId: 'all', // 'all' | 'assets' | 'credit' | <accountId>
+    categoryId: 'all',
+  },
   accounts: [],
   categories: [],
   transactions: [],
@@ -173,6 +177,18 @@ export function updateHistoryFilters(patch, { replace = false } = {}) {
   notify('filters');
 }
 
+export function updateDashboardFilters(patch, { replace = false } = {}) {
+  const defaults = {
+    accountId: 'all',
+    categoryId: 'all',
+  };
+  state = {
+    ...state,
+    dashboardFilters: replace ? { ...defaults, ...patch } : { ...state.dashboardFilters, ...patch },
+  };
+  notify('dashboardFilters');
+}
+
 export async function updateSettings(patch) {
   const nextSettings = { ...state.settings, ...patch, id: DEFAULT_SETTINGS.id };
   await saveSettingsRecord(nextSettings);
@@ -204,11 +220,13 @@ export async function updateAccountInitialBalance(accountId, initialBalance) {
   return updated;
 }
 
-export async function createAccount({ name, color = '#0F8A5F', icon = 'wallet', initialBalance = 0 } = {}) {
+export async function createAccount({ name, kind = 'asset', color = '#0F8A5F', icon = 'wallet', initialBalance = 0 } = {}) {
+  const safeKind = kind === 'credit' ? 'credit' : 'asset';
   const clean = {
     name: String(name || '').trim(),
+    kind: safeKind,
     color: String(color || '#0F8A5F'),
-    icon: String(icon || 'wallet'),
+    icon: String(icon || (safeKind === 'credit' ? 'credit-card' : 'wallet')),
     initialBalance: Math.round(Number(initialBalance ?? 0)),
   };
   const v = validateAccount(clean, state.accounts);
@@ -227,11 +245,15 @@ export async function createAccount({ name, color = '#0F8A5F', icon = 'wallet', 
   return { status: 'saved', account: record };
 }
 
-export async function updateAccount(accountId, { name, color, icon, initialBalance } = {}) {
+export async function updateAccount(accountId, { name, kind, color, icon, initialBalance } = {}) {
   const existing = state.accounts.find((a) => a.id === accountId);
   if (!existing) return { status: 'invalid', errors: ['Cuenta no encontrada.'] };
+  const nextKind = kind !== undefined
+    ? (kind === 'credit' ? 'credit' : 'asset')
+    : (existing.kind === 'credit' ? 'credit' : 'asset');
   const clean = {
     name: name !== undefined ? String(name).trim() : existing.name,
+    kind: nextKind,
     color: color !== undefined ? String(color) : existing.color,
     icon: icon !== undefined ? String(icon) : existing.icon,
     initialBalance: initialBalance !== undefined ? Math.round(Number(initialBalance)) : (existing.initialBalance || 0),
@@ -267,7 +289,8 @@ export async function toggleAccountHidden(accountId) {
 
   let nextSettings = state.settings;
   if (nextHidden) {
-    const fallbackAcc = nextAccounts.find((a) => !a.hidden);
+    const fallbackAcc = nextAccounts.find((a) => !a.hidden && a.kind !== 'credit')
+      || nextAccounts.find((a) => !a.hidden);
     const patch = {};
     if (state.settings.defaultAccountId === accountId && fallbackAcc) patch.defaultAccountId = fallbackAcc.id;
     if (state.settings.lastUsedAccountId === accountId && fallbackAcc) patch.lastUsedAccountId = fallbackAcc.id;
@@ -761,7 +784,12 @@ export async function performCSVImport(transactions) {
 export async function resetAllData() {
   const data = await clearAllUserData();
   undoStack.clear();
-  state = { ...state, ...data, selectedMonth: getCurrentMonthColombia() };
+  state = {
+    ...state,
+    ...data,
+    selectedMonth: getCurrentMonthColombia(),
+    dashboardFilters: { accountId: 'all', categoryId: 'all' },
+  };
   notify('reset');
   return state;
 }

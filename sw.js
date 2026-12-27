@@ -1,4 +1,4 @@
-const CACHE_VERSION = 'v2';
+const CACHE_VERSION = 'v3';
 const CACHE_NAME = `mis-finanzas-${CACHE_VERSION}`;
 
 const PRECACHE_ASSETS = [
@@ -24,6 +24,7 @@ const PRECACHE_ASSETS = [
   './src/core/validation.js',
   './src/core/csv.js',
   './src/db/indexeddb.js',
+  './src/db/migrations.js',
   './src/db/repository.js',
   './src/services/state.js',
   './src/services/speech.js',
@@ -52,9 +53,29 @@ function isAppShellOrCode(url) {
   );
 }
 
+function fetchWithTimeout(request, timeoutMs = 5000) {
+  if (typeof AbortController === 'undefined') {
+    return fetch(request);
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  return fetch(request, { signal: controller.signal }).finally(() => clearTimeout(timer));
+}
+
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(PRECACHE_ASSETS))
+    caches.open(CACHE_NAME).then((cache) => Promise.all(
+      PRECACHE_ASSETS.map(async (assetUrl) => {
+        // Bypass Safari's HTTP disk cache so every new SW version installs fresh files
+        const req = new Request(assetUrl, { cache: 'reload', credentials: 'same-origin' });
+        const resp = await fetch(req);
+        if (resp && resp.ok) {
+          await cache.put(assetUrl, resp);
+        } else {
+          throw new Error(`No se pudo precargar ${assetUrl}`);
+        }
+      })
+    ))
   );
 });
 
@@ -83,23 +104,30 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(request.url);
   if (url.origin !== self.location.origin) return;
 
-  // Network-first for navigation and app code (HTML/JS/CSS/manifest) so releases arrive promptly
+  // Network-first with timeout for navigation and code (Safari-safe fresh Request object)
   if (request.mode === 'navigate' || isAppShellOrCode(url)) {
+    const isNav = request.mode === 'navigate';
+    const netReq = new Request(isNav ? './index.html' : request.url, {
+      cache: 'no-cache',
+      credentials: 'same-origin',
+    });
+
     event.respondWith(
-      fetch(request, { cache: 'no-cache' })
+      fetchWithTimeout(netReq, 5000)
         .then((response) => {
           if (response && response.ok && response.type === 'basic') {
             const copy = response.clone();
-            const cacheKey = request.mode === 'navigate' ? './index.html' : request;
+            const cacheKey = isNav ? './index.html' : request.url;
             caches.open(CACHE_NAME).then((cache) => cache.put(cacheKey, copy));
           }
           return response;
         })
         .catch(() => {
-          if (request.mode === 'navigate') {
-            return caches.match('./index.html');
+          if (isNav) {
+            return caches.match('./index.html', { ignoreSearch: true });
           }
-          return caches.match(request);
+          return caches.match(request, { ignoreSearch: true })
+            .then((hit) => hit || caches.match(request.url, { ignoreSearch: true }));
         })
     );
     return;
@@ -107,7 +135,7 @@ self.addEventListener('fetch', (event) => {
 
   // Cache-first with background refresh for static images/icons
   event.respondWith(
-    caches.match(request).then((cached) => {
+    caches.match(request, { ignoreSearch: true }).then((cached) => {
       const networkFetch = fetch(request)
         .then((response) => {
           if (response && response.ok && response.type === 'basic') {

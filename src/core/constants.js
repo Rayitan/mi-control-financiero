@@ -1,6 +1,6 @@
 export const DB_NAME = 'mis_finanzas_db';
-export const SCHEMA_VERSION = 1;
-export const APP_VERSION = '1.1.0';
+export const SCHEMA_VERSION = 2;
+export const APP_VERSION = '1.2.0';
 export const APP_NAME = 'Mis Finanzas';
 export const TRANSFER_CATEGORY_ID = 'transferencia';
 export const MAX_AMOUNT_COP = 999_999_999_999;
@@ -12,10 +12,16 @@ export const TRANSACTION_TYPES = Object.freeze({
   TRANSFER: 'transfer',
 });
 
+export const ACCOUNT_KINDS = Object.freeze({
+  ASSET: 'asset',
+  CREDIT: 'credit',
+});
+
 export const DEFAULT_ACCOUNTS = Object.freeze([
   {
     id: 'efectivo',
     name: 'Efectivo',
+    kind: ACCOUNT_KINDS.ASSET,
     color: '#0F8A5F',
     icon: 'wallet',
     initialBalance: 0,
@@ -25,6 +31,7 @@ export const DEFAULT_ACCOUNTS = Object.freeze([
   {
     id: 'nequi',
     name: 'Nequi',
+    kind: ACCOUNT_KINDS.ASSET,
     color: '#C02673',
     icon: 'smartphone',
     initialBalance: 0,
@@ -32,21 +39,43 @@ export const DEFAULT_ACCOUNTS = Object.freeze([
     hidden: false,
   },
   {
-    id: 'daviplata',
-    name: 'Daviplata',
-    color: '#DC2626',
-    icon: 'smartphone',
+    id: 'banco',
+    name: 'Bancolombia (ahorros)',
+    kind: ACCOUNT_KINDS.ASSET,
+    color: '#2563EB',
+    icon: 'landmark',
     initialBalance: 0,
     order: 3,
     hidden: false,
   },
   {
-    id: 'banco',
-    name: 'Banco',
-    color: '#2563EB',
+    id: 'nu_cuenta',
+    name: 'Nu cuenta',
+    kind: ACCOUNT_KINDS.ASSET,
+    color: '#7C3AED',
     icon: 'landmark',
     initialBalance: 0,
     order: 4,
+    hidden: false,
+  },
+  {
+    id: 'tc_bancolombia',
+    name: 'Tarjeta de crédito Bancolombia',
+    kind: ACCOUNT_KINDS.CREDIT,
+    color: '#D97706',
+    icon: 'credit-card',
+    initialBalance: 0,
+    order: 5,
+    hidden: false,
+  },
+  {
+    id: 'tc_nu',
+    name: 'Tarjeta Nu',
+    kind: ACCOUNT_KINDS.CREDIT,
+    color: '#9333EA',
+    icon: 'credit-card',
+    initialBalance: 0,
+    order: 6,
     hidden: false,
   },
 ]);
@@ -72,13 +101,15 @@ export const DEFAULT_CATEGORIES = Object.freeze([
 
 export const ACCOUNT_COLORS = Object.freeze([
   '#0F8A5F', '#C02673', '#DC2626', '#2563EB',
-  '#0891B2', '#D97706', '#4F46E5', '#64748B',
+  '#7C3AED', '#9333EA', '#0891B2', '#D97706',
+  '#4F46E5', '#64748B',
 ]);
 
 export const ACCOUNT_ICONS = Object.freeze([
   { id: 'wallet', label: 'Billetera' },
   { id: 'smartphone', label: 'Celular' },
   { id: 'landmark', label: 'Banco' },
+  { id: 'credit-card', label: 'Tarjeta' },
   { id: 'coins', label: 'Ahorros' },
   { id: 'briefcase', label: 'Trabajo' },
   { id: 'shield', label: 'Reserva' },
@@ -121,7 +152,8 @@ export const DEFAULT_SETTINGS = Object.freeze({
   lastBackupAt: null,
   backupReminderSnoozedUntil: null,
   firstUsedAt: null,
-  daviplataMigrated: false,
+  daviplataMigrated: true,
+  schemaMigratedVersion: 2,
 });
 
 export const BACKUP_REMINDER_MIN_TX = 5;

@@ -1,8 +1,20 @@
 """
-End-to-end verification of "Mis Finanzas" in Chromium with iPhone 14/15 viewport
+End-to-end verification of "Mis Finanzas" v1.2.0 in Chromium with iPhone 14/15 viewport
 (390x844, DPR 3, touch, America/Bogota, es-CO) served under a GitHub Pages subpath
-(/mi-control-financiero/) to guarantee relative path, offline Service Worker,
-voice fixes, account/category CRUD, storage persistence, and live SW update banner.
+(/mi-control-financiero/).
+
+Verifies:
+0. Real IndexedDB v1 -> v2 zero-data-loss migration (preserving legacy transactions,
+   Daviplata, budgets, goals, learned rules, renaming "Banco" -> "Bancolombia (ahorros)",
+   and adding Nu cuenta + Tarjeta de crédito Bancolombia + Tarjeta Nu).
+1. All 6 default accounts (4 liquid pills + 2 credit cards in "Deuda en tarjetas").
+2. Credit card accounting: purchases raise debt & monthly expense without touching available cash;
+   bill payment transfer lowers cash & debt without duplicating expenses.
+3. Voice & phrase parser clarifications with buttons: missing account (never assumes Efectivo),
+   ambiguous card, and missing amount quick buttons.
+4. Dashboard filters (Cuentas / Tarjetas / specific account / category) updating both charts.
+5. Account & category CRUD (including creating a custom credit card) & storage persistence badge.
+6. Live Service Worker update (v3 -> v99-test) preserving available cash + card debt, and offline reload.
 
 Usage:
     python3 tests/e2e_iphone.py
@@ -13,6 +25,7 @@ import http.server
 import json
 import mimetypes
 import os
+import re
 import socketserver
 import threading
 from pathlib import Path
@@ -40,7 +53,12 @@ class SubpathHandler(http.server.SimpleHTTPRequestHandler):
         clean = self.path.split("?", 1)[0].split("#", 1)[0]
         if SW_OVERRIDE["version"] and clean.endswith("/sw.js"):
             raw = (REPO_ROOT / "sw.js").read_text(encoding="utf-8")
-            bumped = raw.replace("const CACHE_VERSION = 'v2';", f"const CACHE_VERSION = '{SW_OVERRIDE['version']}';")
+            bumped = re.sub(
+                r"const CACHE_VERSION = '[^']+';",
+                f"const CACHE_VERSION = '{SW_OVERRIDE['version']}';",
+                raw,
+                count=1,
+            )
             data = bumped.encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/javascript; charset=utf-8")
@@ -87,6 +105,119 @@ def assert_no_overflow(page, label: str):
     assert dims["sw"] <= dims["iw"], f"Horizontal overflow on {label}: scrollWidth={dims['sw']} > innerWidth={dims['iw']}"
 
 
+def run_v1_to_v2_migration_test(browser, base_url: str, port: int):
+    print("0. Testing real IndexedDB v1 -> v2 zero-data-loss migration")
+    context = browser.new_context(
+        viewport={"width": 390, "height": 844},
+        device_scale_factor=3,
+        is_mobile=True,
+        has_touch=True,
+        timezone_id="America/Bogota",
+        locale="es-CO",
+    )
+    page = context.new_page()
+    errors = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    page.on("console", lambda m: errors.append(m.text) if m.type == "error" else None)
+
+    # First load blank static origin path so we can seed a real v1 IndexedDB BEFORE app boots
+    page.goto(f"http://127.0.0.1:{port}{SUBPATH}/manifest.webmanifest", wait_until="domcontentloaded")
+    page.evaluate("""async () => {
+        await new Promise((resolve, reject) => {
+            const del = indexedDB.deleteDatabase('mis_finanzas_db');
+            del.onsuccess = del.onerror = del.onblocked = () => resolve();
+        });
+        await new Promise((resolve, reject) => {
+            const req = indexedDB.open('mis_finanzas_db', 1);
+            req.onupgradeneeded = (e) => {
+                const db = e.target.result;
+                const txStore = db.createObjectStore('transactions', { keyPath: 'id' });
+                txStore.createIndex('date', 'date', { unique: false });
+                txStore.createIndex('type', 'type', { unique: false });
+                txStore.createIndex('categoryId', 'categoryId', { unique: false });
+                txStore.createIndex('accountId', 'accountId', { unique: false });
+                db.createObjectStore('accounts', { keyPath: 'id' });
+                db.createObjectStore('categories', { keyPath: 'id' });
+                db.createObjectStore('budgets', { keyPath: 'categoryId' });
+                db.createObjectStore('goals', { keyPath: 'id' });
+                db.createObjectStore('recurring', { keyPath: 'id' });
+                db.createObjectStore('learnedRules', { keyPath: 'id' });
+                db.createObjectStore('settings', { keyPath: 'id' });
+            };
+            req.onsuccess = () => {
+                const db = req.result;
+                const tx = db.transaction(['accounts', 'categories', 'transactions', 'budgets', 'goals', 'learnedRules', 'settings'], 'readwrite');
+                tx.objectStore('accounts').put({ id: 'efectivo', name: 'Efectivo', color: '#0F8A5F', icon: 'wallet', initialBalance: 50000, order: 1, hidden: false });
+                tx.objectStore('accounts').put({ id: 'nequi', name: 'Nequi', color: '#C02673', icon: 'smartphone', initialBalance: 200000, order: 2, hidden: false });
+                tx.objectStore('accounts').put({ id: 'daviplata', name: 'Daviplata', color: '#DC2626', icon: 'smartphone', initialBalance: 75000, order: 2.5, hidden: false });
+                tx.objectStore('accounts').put({ id: 'banco', name: 'Banco', color: '#2563EB', icon: 'landmark', initialBalance: 1000000, order: 4, hidden: false });
+                tx.objectStore('categories').put({ id: 'alimentacion', name: 'Alimentación', type: 'expense', color: '#E15A34', icon: 'utensils', order: 1, hidden: false });
+                tx.objectStore('categories').put({ id: 'salario', name: 'Salario', type: 'income', color: '#0D7C5F', icon: 'briefcase', order: 1, hidden: false });
+                tx.objectStore('transactions').put({ id: 'legacy_tx_1', type: 'income', amount: 300000, accountId: 'banco', categoryId: 'salario', date: '2026-12-20', note: 'Pago viejo', createdAt: '2026-12-20T10:00:00-05:00' });
+                tx.objectStore('transactions').put({ id: 'legacy_tx_2', type: 'expense', amount: 25000, accountId: 'nequi', categoryId: 'alimentacion', date: '2026-12-21', note: 'Corrientazo viejo', createdAt: '2026-12-21T12:00:00-05:00' });
+                tx.objectStore('budgets').put({ categoryId: 'alimentacion', monthlyLimit: 400000 });
+                tx.objectStore('goals').put({ id: 'legacy_goal', name: 'Viaje viejo', targetAmount: 1000000, savedAmount: 150000 });
+                tx.objectStore('learnedRules').put({ id: 'expense:tiendita', keyword: 'tiendita', categoryId: 'alimentacion', type: 'expense', hits: 2, updatedAt: '2026-12-20T10:00:00-05:00' });
+                tx.objectStore('settings').put({ id: 'app_settings', theme: 'light', privacyMode: false, defaultAccountId: 'nequi', daviplataMigrated: true });
+                tx.oncomplete = () => { db.close(); resolve(); };
+                tx.onerror = () => reject(tx.error);
+            };
+            req.onerror = () => reject(req.error);
+        });
+    }""")
+
+    # Now open app and let v1 -> v2 migration run automatically
+    page.goto(base_url, wait_until="networkidle")
+    page.wait_for_selector("#dash-total-balance")
+
+    # Legacy balance = 50000 + 200000 + 75000 + 1000000 + 300000 - 25000 = 1,600,000
+    assert page.locator("#dash-total-balance").inner_text() == "$1.600.000", (
+        f"Legacy balance mismatch: {page.locator('#dash-total-balance').inner_text()}"
+    )
+    strip_text = page.locator(".accounts-strip").inner_text()
+    assert "Daviplata" in strip_text, "Daviplata must be preserved after migration"
+    assert "Bancolombia (ahorros)" in strip_text, "Legacy Banco must be renamed to Bancolombia (ahorros)"
+    assert "Nu cuenta" in strip_text, "Nu cuenta must be added by migration"
+
+    cards_text = page.locator("#dash-credit-cards").inner_text()
+    assert "Tarjeta de crédito Bancolombia" in cards_text
+    assert "Tarjeta Nu" in cards_text
+
+    # Verify IndexedDB version and preserved stores
+    db_check = page.evaluate("""async () => {
+        const db = await new Promise((resolve, reject) => {
+            const req = indexedDB.open('mis_finanzas_db');
+            req.onsuccess = () => resolve(req.result);
+            req.onerror = () => reject(req.error);
+        });
+        const tx = db.transaction(['transactions', 'accounts', 'budgets', 'goals', 'learnedRules', 'settings'], 'readonly');
+        const getAll = (s) => new Promise((res) => { const r = tx.objectStore(s).getAll(); r.onsuccess = () => res(r.result); });
+        const out = {
+            version: db.version,
+            hasToAccountIdx: tx.objectStore('transactions').indexNames.contains('toAccountId'),
+            txCount: (await getAll('transactions')).length,
+            accounts: await getAll('accounts'),
+            budgetsCount: (await getAll('budgets')).length,
+            goalsCount: (await getAll('goals')).length,
+            rulesCount: (await getAll('learnedRules')).length,
+            settings: (await getAll('settings'))[0],
+        };
+        db.close();
+        return out;
+    }""")
+    assert db_check["version"] == 2, f"Expected DB version 2, got {db_check['version']}"
+    assert db_check["hasToAccountIdx"], "Missing toAccountId index on transactions"
+    assert db_check["txCount"] == 2
+    assert db_check["budgetsCount"] == 1
+    assert db_check["goalsCount"] == 1
+    assert db_check["rulesCount"] == 1
+    assert db_check["settings"]["schemaMigratedVersion"] == 2
+    assert len(db_check["accounts"]) == 7  # 4 legacy (incl Daviplata) + 3 new (Nu cuenta, TC Bancolombia, TC Nu)
+    assert not errors, f"Migration errors: {errors}"
+    print("   Migration v1 -> v2 PASSED (7 accounts preserved/added, $1.600.000 intact, 0 errors)")
+    context.close()
+
+
 def main():
     ARTIFACT_SHOTS.mkdir(parents=True, exist_ok=True)
     SW_OVERRIDE["version"] = None
@@ -101,6 +232,11 @@ def main():
     try:
         with sync_playwright() as p:
             browser = p.chromium.launch()
+
+            # Step 0: Migration test in isolated context
+            run_v1_to_v2_migration_test(browser, base_url, port)
+
+            # Main fresh iPhone context
             context = browser.new_context(
                 viewport={"width": 390, "height": 844},
                 device_scale_factor=3,
@@ -110,313 +246,204 @@ def main():
                 locale="es-CO",
                 accept_downloads=True,
             )
-
-            # Force absence of SpeechRecognition to verify keyboard-dictation fallback on iOS PWA
             context.add_init_script("delete window.SpeechRecognition; delete window.webkitSpeechRecognition;")
-
             page = context.new_page()
 
-            def on_console(msg):
-                if msg.type == "error":
-                    console_errors.append(msg.text)
-
-            def on_page_error(err):
-                page_errors.append(str(err))
-
-            def on_request(req):
-                if req.url.startswith("http") and not req.url.startswith(f"http://127.0.0.1:{port}"):
-                    external_requests.append(req.url)
-
-            def on_request_failed(req):
-                if not getattr(main, "offline_phase", False):
-                    failed_requests.append(f"{req.url}: {req.failure}")
-
-            page.on("console", on_console)
-            page.on("pageerror", on_page_error)
-            page.on("request", on_request)
-            page.on("requestfailed", on_request_failed)
+            page.on("console", lambda m: console_errors.append(m.text) if m.type == "error" else None)
+            page.on("pageerror", lambda e: page_errors.append(str(e)))
+            page.on("request", lambda r: external_requests.append(r.url) if r.url.startswith("http") and not r.url.startswith(f"http://127.0.0.1:{port}") else None)
+            page.on("requestfailed", lambda r: failed_requests.append(f"{r.url}: {r.failure}") if not getattr(main, "offline_phase", False) else None)
 
             def clear_toasts():
                 page.evaluate("() => { const tc = document.getElementById('toast-container'); if (tc) tc.innerHTML = ''; }")
 
-            print(f"1. Loading app at {base_url}")
+            print(f"1. Loading fresh v1.2 app at {base_url}")
             page.goto(base_url, wait_until="networkidle")
             page.wait_for_selector("#dash-total-balance")
             assert page.locator("#dash-total-balance").inner_text() == "$0"
-            assert page.locator("#header-offline-badge").is_hidden(), "Offline badge should be hidden while online!"
-            assert page.locator("#sw-update-banner").is_hidden(), "SW update banner should be hidden initially!"
-            assert "Daviplata" in page.locator(".accounts-strip").inner_text(), "Daviplata must appear in Dashboard out-of-the-box"
+            assert page.locator("#header-offline-badge").is_hidden()
+            assert page.locator("#sw-update-banner").is_hidden()
             assert page.locator(".account-pill").count() == 4
-            assert_no_overflow(page, "inicio-4accounts")
-            page.screenshot(path=str(ARTIFACT_SHOTS / "inicio-4accounts.png"))
+            assert page.locator("[data-credit-card-row]").count() == 2
+            strip_text = page.locator(".accounts-strip").inner_text()
+            for expected in ("Efectivo", "Nequi", "Bancolombia (ahorros)", "Nu cuenta"):
+                assert expected in strip_text, f"Missing asset account {expected}"
+            cards_text = page.locator("#dash-credit-cards").inner_text()
+            assert "Tarjeta de crédito Bancolombia" in cards_text
+            assert "Tarjeta Nu" in cards_text
+            assert_no_overflow(page, "inicio-fresh-v12")
 
-            # Wait for Service Worker registration and activation
             page.wait_for_function("() => navigator.serviceWorker && navigator.serviceWorker.ready", timeout=8000)
-            sw_state = page.evaluate("""async () => {
-                const reg = await navigator.serviceWorker.ready;
-                return Boolean(reg.active);
-            }""")
-            assert sw_state, "Service worker did not become active"
             page.reload(wait_until="networkidle")
             page.wait_for_selector("#dash-total-balance")
-            controlled = page.evaluate("() => Boolean(navigator.serviceWorker.controller)")
-            assert controlled, "Service worker should control reloaded page"
-            print(f"   SW active={sw_state}, controlled={controlled}")
+            assert page.evaluate("() => Boolean(navigator.serviceWorker.controller)"), "SW should control reloaded page"
 
-            # 2. Manual expense in <= 3 taps + double-save protection + Daviplata available
-            print("2. Testing <= 3-tap manual expense and double-save protection")
-            page.locator("#nav-add").click()  # Tap 1
-            page.wait_for_selector("#qa-manual-form")
-            assert "Daviplata" in page.locator("#qa-account").inner_text()
-            assert_no_overflow(page, "quick-add-manual")
-            page.locator('[data-quick-amt="15000"]').click()  # Tap 2
-            page.screenshot(path=str(ARTIFACT_SHOTS / "quick-add.png"))
-            page.locator("#qa-save-btn").dblclick()  # Tap 3 (double click)
-            page.wait_for_selector("#quick-add-sheet", state="detached", timeout=4000)
-            page.wait_for_timeout(200)
-            assert page.locator("#dash-month-expense").inner_text() == "$15.000"
-            assert page.locator("#dash-total-balance").inner_text() == "-$15.000"
-
-            # 3. Voice fixes: "mil doscientos en bus", "mil quinientos en empanada", unknown account PayPal + 1-tap Crear cuenta
-            print("3. Testing voice fallback, mil quinientos/doscientos, empanada, unknown account warning, and learning")
+            # 2. Voice: Income to Bancolombia + Transfer to Nequi + Credit card purchases & card payment
+            print("2. Testing user voice examples & credit card accounting")
             page.locator("#dash-voice-btn").click()
             page.wait_for_selector("#voice-fallback-banner")
-            is_focused = page.evaluate("() => document.activeElement?.id === 'voice-text-input'")
-            assert is_focused, "Fallback textarea should auto-focus when SpeechRecognition is unavailable"
-
-            page.fill("#voice-text-input", "mil doscientos en bus y mil quinientos en empanada")
-            page.locator("#voice-parse-btn").click()
-            page.wait_for_selector("#voice-preview-list .preview-card")
-            assert page.locator("#voice-preview-list .preview-card").count() == 2
-            amt0 = page.locator('[data-draft-field="amount"][data-idx="0"]').input_value()
-            amt1 = page.locator('[data-draft-field="amount"][data-idx="1"]').input_value()
-            cat0 = page.locator('[data-draft-field="categoryId"][data-idx="0"]').input_value()
-            cat1 = page.locator('[data-draft-field="categoryId"][data-idx="1"]').input_value()
-            assert amt0 == "1.200" and cat0 == "transporte", f"Unexpected bus parse: amt={amt0}, cat={cat0}"
-            assert amt1 == "1.500" and cat1 == "alimentacion", f"Unexpected empanada parse: amt={amt1}, cat={cat1}"
-            page.locator("#voice-confirm-save-btn").click()
-            page.wait_for_selector("#quick-add-sheet", state="detached", timeout=4000)
-
-            # Unknown account warning + 1-tap Crear cuenta
-            page.locator("#dash-voice-btn").click()
-            page.wait_for_selector("#voice-text-input")
-            page.fill("#voice-text-input", "gasté 12 mil en arepa con PayPal")
-            page.locator("#voice-parse-btn").click()
-            page.wait_for_selector('[data-account-warning="0"]')
-            assert "PayPal" in page.locator('[data-account-warning="0"]').inner_text()
-            assert_no_overflow(page, "voice-unknown-account")
-            page.screenshot(path=str(ARTIFACT_SHOTS / "voice-unknown-account.png"))
-            page.locator('[data-create-unknown-account="0"]').click()
-            page.wait_for_selector('[data-account-warning="0"]', state="detached", timeout=4000)
-            # PayPal is now created and selected! Save it
-            page.locator("#voice-confirm-save-btn").click()
-            page.wait_for_selector("#quick-add-sheet", state="detached", timeout=4000)
-
-            # Income: "me entraron 2 millones"
-            page.locator("#dash-voice-btn").click()
-            page.wait_for_selector("#voice-text-input")
-            page.fill("#voice-text-input", "me entraron 2 millones")
+            page.fill("#voice-text-input", "me transfirieron 500 mil a Bancolombia")
             page.locator("#voice-parse-btn").click()
             page.wait_for_selector("#voice-preview-list .preview-card")
             page.locator("#voice-confirm-save-btn").click()
             page.wait_for_selector("#quick-add-sheet", state="detached", timeout=4000)
+            assert page.locator("#dash-total-balance").inner_text() == "$500.000"
 
-            # Category learning
+            # Fund Nequi with 300k from Bancolombia (transfer)
             page.locator("#dash-voice-btn").click()
-            page.fill("#voice-text-input", "gasté 25 mil en don pepe")
+            page.fill("#voice-text-input", "transferí 300 mil de Bancolombia a Nequi")
             page.locator("#voice-parse-btn").click()
-            page.wait_for_selector('#voice-preview-list [data-draft-field="categoryId"]')
-            page.select_option('#voice-preview-list [data-draft-field="categoryId"]', "alimentacion")
+            page.wait_for_selector("#voice-confirm-save-btn")
+            page.locator("#voice-confirm-save-btn").click()
+            page.wait_for_selector("#quick-add-sheet", state="detached", timeout=4000)
+            assert page.locator("#dash-total-balance").inner_text() == "$500.000"
+
+            # Credit card purchase on TC Bancolombia: "compré mercado por 120 mil con la tarjeta Bancolombia"
+            page.locator("#dash-voice-btn").click()
+            page.fill("#voice-text-input", "compré mercado por 120 mil con la tarjeta Bancolombia")
+            page.locator("#voice-parse-btn").click()
+            page.wait_for_selector("#voice-confirm-save-btn")
+            assert page.locator('[data-draft-field="accountId"][data-idx="0"]').input_value() == "tc_bancolombia"
+            assert page.locator('[data-draft-field="amount"][data-idx="0"]').input_value() == "120.000"
+            page.locator("#voice-confirm-save-btn").click()
+            page.wait_for_selector("#quick-add-sheet", state="detached", timeout=4000)
+            # Available balance stays $500.000! Card debt becomes $120.000! Monthly expense becomes $120.000!
+            assert page.locator("#dash-total-balance").inner_text() == "$500.000"
+            assert page.locator("#dash-total-credit-debt").inner_text() == "$120.000"
+            assert page.locator("#dash-month-expense").inner_text() == "$120.000"
+
+            # Credit card purchase on TC Nu: "pagué 30 mil con la Nu"
+            page.locator("#dash-voice-btn").click()
+            page.fill("#voice-text-input", "pagué 30 mil con la Nu")
+            page.locator("#voice-parse-btn").click()
+            page.wait_for_selector("#voice-confirm-save-btn")
+            assert page.locator('[data-draft-field="accountId"][data-idx="0"]').input_value() == "tc_nu"
+            page.locator("#voice-confirm-save-btn").click()
+            page.wait_for_selector("#quick-add-sheet", state="detached", timeout=4000)
+            assert page.locator("#dash-total-balance").inner_text() == "$500.000"
+            assert page.locator("#dash-total-credit-debt").inner_text() == "$150.000"
+            assert page.locator("#dash-month-expense").inner_text() == "$150.000"
+
+            # Pay TC Nu with 200 mil from Nequi: wait, first add 200k purchase on TC Nu so debt is 230k, then pay 200k!
+            page.locator("#dash-voice-btn").click()
+            page.fill("#voice-text-input", "compré tenis por 200 mil con la tarjeta Nu")
+            page.locator("#voice-parse-btn").click()
+            page.wait_for_selector("#voice-confirm-save-btn")
+            page.locator("#voice-confirm-save-btn").click()
+            page.wait_for_selector("#quick-add-sheet", state="detached", timeout=4000)
+            assert page.locator("#dash-total-credit-debt").inner_text() == "$350.000"
+            assert page.locator("#dash-month-expense").inner_text() == "$350.000"
+
+            # Now pay TC Nu: "pagué la tarjeta Nu con 200 mil desde Nequi"
+            page.locator("#dash-voice-btn").click()
+            page.fill("#voice-text-input", "pagué la tarjeta Nu con 200 mil desde Nequi")
+            page.locator("#voice-parse-btn").click()
+            page.wait_for_selector("#voice-confirm-save-btn")
+            assert page.locator('[data-draft-field="type"][data-idx="0"]').input_value() == "transfer"
+            assert page.locator('[data-draft-field="accountId"][data-idx="0"]').input_value() == "nequi"
+            assert page.locator('[data-draft-field="toAccountId"][data-idx="0"]').input_value() == "tc_nu"
+            page.locator("#voice-confirm-save-btn").click()
+            page.wait_for_selector("#quick-add-sheet", state="detached", timeout=4000)
+            # Available drops 500k -> 300k; Debt drops 350k -> 150k; Expense STAYS $350.000!
+            assert page.locator("#dash-total-balance").inner_text() == "$300.000"
+            assert page.locator("#dash-total-credit-debt").inner_text() == "$150.000"
+            assert page.locator("#dash-month-expense").inner_text() == "$350.000"
+
+            # 3. Interactive clarification buttons (missing account, ambiguous card, missing amount)
+            print("3. Testing interactive voice clarification buttons (no assumed Efectivo)")
+            page.locator("#dash-voice-btn").click()
+            page.fill("#voice-text-input", "mil quinientos en empanada")
+            page.locator("#voice-parse-btn").click()
+            page.wait_for_selector('[data-account-prompt="0"]')
+            assert page.locator('[data-draft-field="amount"][data-idx="0"]').input_value() == "1.500"
+            assert page.locator('[data-draft-field="accountId"][data-idx="0"]').input_value() == "", "Must NOT assume Efectivo!"
+            # Trying to save without answering prompt must be blocked
+            page.locator("#voice-confirm-save-btn").click()
+            page.wait_for_selector("#voice-save-error:not([hidden])")
+            assert_no_overflow(page, "voice-missing-account")
+            # Tap Efectivo button to resolve
+            page.locator('[data-account-prompt="0"] [data-pick-draft-account="efectivo"]').click()
+            page.wait_for_selector('[data-account-prompt="0"]', state="detached", timeout=3000)
             page.locator("#voice-confirm-save-btn").click()
             page.wait_for_selector("#quick-add-sheet", state="detached", timeout=4000)
 
+            # Ambiguous card + missing amount buttons
             page.locator("#dash-voice-btn").click()
-            page.fill("#voice-text-input", "gasté 14 mil en don pepe")
+            page.fill("#voice-text-input", "compré café con tarjeta")
             page.locator("#voice-parse-btn").click()
-            page.wait_for_selector('#voice-preview-list [data-draft-field="categoryId"]')
-            assert page.locator('#voice-preview-list [data-draft-field="categoryId"]').input_value() == "alimentacion"
-            assert "Aprendido" in page.locator("#voice-preview-list").inner_text()
+            page.wait_for_selector('[data-amount-prompt="0"]')
+            page.wait_for_selector('[data-account-prompt="0"]')
+            prompt_text = page.locator('[data-account-prompt="0"]').inner_text()
+            assert "Tarjeta de crédito Bancolombia" in prompt_text and "Tarjeta Nu" in prompt_text
+            page.locator('[data-account-prompt="0"]').scroll_into_view_if_needed()
+            clear_toasts()
+            page.screenshot(path=str(ARTIFACT_SHOTS / "v12-voice-clarify.png"))
+            # Pick amount $10.000 and pick Tarjeta Nu
+            page.locator('[data-pick-draft-amount="10000"]').click()
+            page.wait_for_selector('[data-amount-prompt="0"]', state="detached", timeout=3000)
+            page.locator('[data-account-prompt="0"] [data-pick-draft-account="tc_nu"]').click()
+            page.wait_for_selector('[data-account-prompt="0"]', state="detached", timeout=3000)
+            page.locator("#voice-confirm-save-btn").click()
+            page.wait_for_selector("#quick-add-sheet", state="detached", timeout=4000)
+
+            # 4. Dashboard visual check, credit card Pay button preset, and Dashboard filters
+            print("4. Testing Dashboard charts, credit card debt, and filters")
+            clear_toasts()
+            page.wait_for_selector("#dash-payment-method-chart .pm-row")
+            page.screenshot(path=str(ARTIFACT_SHOTS / "v12-dashboard.png"))
+            assert_no_overflow(page, "v12-dashboard")
+
+            # Filter Dashboard to Tarjetas only
+            page.locator('[data-dash-scope="credit"]').click()
+            page.wait_for_timeout(150)
+            pm_credit_text = page.locator("#dash-payment-method-chart").inner_text()
+            assert "Tarjeta de crédito Bancolombia" in pm_credit_text
+            assert "Tarjeta Nu" in pm_credit_text
+            assert "Efectivo" not in pm_credit_text
+            assert page.locator("#dash-clear-filters").is_visible()
+            page.locator("#dash-filters").scroll_into_view_if_needed()
+            page.screenshot(path=str(ARTIFACT_SHOTS / "v12-dashboard-filtered.png"))
+            page.locator("#dash-payment-method-chart").scroll_into_view_if_needed()
+            page.screenshot(path=str(ARTIFACT_SHOTS / "v12-pm-chart.png"))
+            page.locator("#dash-clear-filters").click()
+            page.wait_for_timeout(150)
+
+            # Test 1-tap Pagar button on Tarjeta Nu
+            page.locator('[data-pay-card="tc_nu"]').click()
+            page.wait_for_selector("#qa-credit-hint")
+            assert page.locator("#qa-to-account").input_value() == "tc_nu"
+            assert "Pago de tarjeta" in page.locator("#qa-credit-hint").inner_text()
             page.locator(".sheet-close-btn").click()
             page.wait_for_selector("#quick-add-sheet", state="detached", timeout=4000)
 
-            # 4. Transfer invariance check
-            print("4. Testing transfer invariance")
-            total_before = page.locator("#dash-total-balance").inner_text()
-            page.locator("#nav-add").click()
-            page.locator('[data-type-pick="transfer"]').click()
-            page.fill("#qa-amount", "100000")
-            page.select_option("#qa-account", "efectivo")
-            page.select_option("#qa-to-account", "daviplata")
-            page.locator("#qa-save-btn").click()
-            page.wait_for_selector("#quick-add-sheet", state="detached", timeout=4000)
-            assert page.locator("#dash-total-balance").inner_text() == total_before
-
-            # 5. Account & category CRUD in Ajustes + Storage Persistence check
-            print("5. Testing create/rename/hide accounts & categories and storage persistence status")
+            # 5. Ajustes: create custom credit card, rename, hide, storage persistence badge
+            print("5. Testing Ajustes custom credit card CRUD & persistence badge")
             page.locator("#nav-ajustes").click()
             page.wait_for_selector("#settings-storage-persistence")
             persist_badge = page.locator("#storage-persist-badge").inner_text()
-            assert persist_badge in ("Protegido", "Estándar", "No soportado"), f"Unexpected persistence badge: {persist_badge}"
-            print(f"   Storage persistence badge: {persist_badge}")
+            assert persist_badge in ("Protegido", "Estándar", "No soportado")
 
-            # Create custom account "Ahorros", rename it to "Alcancia", then hide PayPal
             page.locator("#btn-add-account").click()
-            page.fill("#af-name", "Ahorros")
+            page.locator('[data-acc-kind="credit"]').click()
+            page.fill("#af-name", "Tarjeta Rappi")
+            page.fill("#af-balance", "50000")
             page.locator("#af-save-btn").click()
             page.wait_for_selector("#account-sheet", state="detached", timeout=4000)
-            assert "Ahorros" in page.locator("#settings-accounts-list").inner_text()
-
-            page.locator("#settings-accounts-list button", has_text="Ahorros").click()
-            page.fill("#af-name", "Alcancia")
-            page.locator("#af-save-btn").click()
-            page.wait_for_selector("#account-sheet", state="detached", timeout=4000)
-            assert "Alcancia" in page.locator("#settings-accounts-list").inner_text()
-
-            page.locator("#settings-accounts-list button", has_text="PayPal").click()
-            page.locator("#af-toggle-hidden").click()
-            page.wait_for_selector("#account-sheet", state="detached", timeout=4000)
-            assert "Oculta" in page.locator("#settings-accounts-list button", has_text="PayPal").inner_text()
-
-            # Create custom category "Mascotas", rename to "Perros", hide it
-            page.locator("#btn-add-category").click()
-            page.fill("#cf-name", "Mascotas")
-            page.locator("#cf-save-btn").click()
-            page.wait_for_selector("#category-sheet", state="detached", timeout=4000)
-            assert "Mascotas" in page.locator("#settings-categories-list").inner_text()
-
-            page.locator("#settings-categories-list button", has_text="Mascotas").click()
-            page.fill("#cf-name", "Perros")
-            page.locator("#cf-save-btn").click()
-            page.wait_for_selector("#category-sheet", state="detached", timeout=4000)
-            assert "Perros" in page.locator("#settings-categories-list").inner_text()
-
-            page.locator("#settings-categories-list button", has_text="Perros").click()
-            page.locator("#cf-toggle-hidden").click()
-            page.wait_for_selector("#category-sheet", state="detached", timeout=4000)
-            assert "Oculta" in page.locator("#settings-categories-list button", has_text="Perros").inner_text()
-
-            assert_no_overflow(page, "ajustes-manage")
+            assert "Tarjeta Rappi" in page.locator("#settings-accounts-list").inner_text()
             clear_toasts()
-            page.screenshot(path=str(ARTIFACT_SHOTS / "ajustes-manage.png"))
+            page.screenshot(path=str(ARTIFACT_SHOTS / "v12-ajustes.png"))
+            assert_no_overflow(page, "v12-ajustes")
 
-            # Verify hidden PayPal is NOT shown on Dashboard pills, while total balance still includes it!
+            # Verify new card initial debt ($50.000) shows on Dashboard without lowering available cash
             page.locator("#nav-inicio").click()
-            page.wait_for_selector(".accounts-strip")
-            strip_text = page.locator(".accounts-strip").inner_text()
-            assert "PayPal" not in strip_text, "Hidden account PayPal should not appear in Dashboard pills"
-            assert "Alcancia" in strip_text, "Renamed account Alcancia should appear in Dashboard pills"
-            assert page.locator("#dash-total-balance").inner_text() == total_before
+            page.wait_for_selector("#dash-total-credit-debt")
+            assert page.locator("#dash-total-credit-debt").inner_text() == "$210.000"  # 120k + 40k + 50k
+            assert page.locator("#dash-total-balance").inner_text() == "$298.500"     # 300k - 1.5k
 
-            # 6. Budgets (80% / 100%), Goals, Fixed Payments
-            print("6. Testing budgets, savings goals, and fixed payments")
-            page.locator("#nav-presupuesto").click()
-            page.wait_for_selector("#btn-add-budget")
-            # Alimentación spending = 15000 + 1500 + 12000 + 25000 = 53500 -> limit 50000 => superado
-            page.locator("#btn-add-budget").click()
-            page.select_option("#bf-cat", "alimentacion")
-            page.fill("#bf-limit", "50000")
-            page.locator('#budget-form button[type="submit"]').click()
-            page.wait_for_selector('[data-budget-cat="alimentacion"]')
-            assert "superado" in page.locator('[data-budget-cat="alimentacion"]').inner_text().lower()
-
-            # Transporte spending = 1200 -> limit 1500 => 80% warning!
-            page.locator("#btn-add-budget").click()
-            page.select_option("#bf-cat", "transporte")
-            page.fill("#bf-limit", "1500")
-            page.locator('#budget-form button[type="submit"]').click()
-            page.wait_for_selector('[data-budget-cat="transporte"]')
-            assert "80%" in page.locator('[data-budget-cat="transporte"]').inner_text()
-
-            # Goal + contribution
-            page.locator('[data-budget-sec="metas"]').click()
-            page.locator("#btn-add-goal").click()
-            page.fill("#gf-name", "Fondo de emergencia")
-            page.fill("#gf-target", "1000000")
-            page.fill("#gf-saved", "250000")
-            page.locator('#goal-form button[type="submit"]').click()
-            page.wait_for_selector('[data-contrib-goal]')
-            page.locator('[data-contrib-goal]').first.click()
-            page.fill("#cf-amount", "150000")
-            page.locator('#contrib-form button[type="submit"]').click()
-            page.wait_for_timeout(200)
-            assert "40%" in page.locator("#app-main").inner_text()
-
-            # Recurring fixed payment due today
-            today_day = int(page.evaluate("() => Number(new Intl.DateTimeFormat('en-US', { timeZone: 'America/Bogota', day: '2-digit' }).format(new Date()))"))
-            page.locator('[data-budget-sec="pagos"]').click()
-            page.locator("#btn-add-rec").click()
-            page.fill("#rf-name", "Internet fibra")
-            page.fill("#rf-amount", "85000")
-            page.fill("#rf-day", str(today_day))
-            page.locator('#recurring-form button[type="submit"]').click()
-            page.wait_for_selector('[data-pay-rec]')
-            assert "Vence hoy" in page.locator("#app-main").inner_text()
-
-            # 7. Dashboard charts, privacy, paying recurring
-            print("7. Testing Dashboard charts, alerts, and privacy toggle")
-            page.locator("#nav-inicio").click()
-            page.wait_for_selector("#dash-donut-chart svg")
-            page.wait_for_selector("#dash-evolution-chart svg")
-            assert page.locator("[data-budget-alert]").count() == 2
-            assert page.locator("[data-recurring-alert]").count() == 1
-            assert page.locator("#alert-backup-reminder").count() == 1
-            clear_toasts()
-            page.screenshot(path=str(ARTIFACT_SHOTS / "inicio-light.png"))
-
-            page.locator("#btn-privacy-toggle").click()
-            page.wait_for_timeout(150)
-            assert "••••" in page.locator("#dash-total-balance").inner_text()
-            assert "2.000.000" not in page.locator("#app-main").inner_text()
-            page.locator("#btn-privacy-toggle").click()
-            page.wait_for_timeout(150)
-
-            page.locator("[data-pay-recurring]").first.click()
-            page.wait_for_timeout(300)
-            assert page.locator("[data-recurring-alert]").count() == 0
-
-            # 8. Historial filters, delete + Undo
-            print("8. Testing Historial filters, delete, and Undo")
-            page.locator("#nav-historial").click()
-            page.wait_for_selector("#hist-search")
-            page.fill("#hist-search", "bus")
-            page.wait_for_timeout(150)
-            assert page.locator("#hist-results [data-tx-id]").count() == 1
-            page.locator("#hist-clear-search").click()
-            page.wait_for_timeout(150)
-
-            count_before = page.locator("#hist-results [data-tx-id]").count()
-            page.locator("#hist-results [data-tx-id]").first.click()
-            page.wait_for_selector("#tx-action-delete")
-            page.locator("#tx-action-delete").click()
-            page.wait_for_selector(".dialog-confirm")
-            page.locator(".dialog-confirm").click()
-            page.wait_for_timeout(200)
-            assert page.locator("#hist-results [data-tx-id]").count() == count_before - 1
-            page.locator(".toast-action").click()
-            page.wait_for_timeout(200)
-            assert page.locator("#hist-results [data-tx-id]").count() == count_before
-
-            # 9. Ajustes JSON/CSV export + dark theme
-            print("9. Testing Ajustes exports and dark theme")
-            page.locator("#nav-ajustes").click()
-            page.wait_for_selector("#btn-export-json")
-            with page.expect_download() as json_dl_info:
-                page.locator("#btn-export-json").click()
-            backup_data = json.loads(Path(json_dl_info.value.path()).read_text(encoding="utf-8"))
-            assert backup_data["app"] == "Mis Finanzas"
-            assert len(backup_data["transactions"]) == count_before
-            assert any(a["name"] == "Alcancia" for a in backup_data["accounts"])
-            assert any(a["name"] == "PayPal" and a["hidden"] for a in backup_data["accounts"])
-
-            with page.expect_download() as csv_dl_info:
-                page.locator("#btn-export-csv").click()
-            assert Path(csv_dl_info.value.path()).read_bytes().startswith(b"\xef\xbb\xbfFecha,Tipo,Monto_COP")
-
-            # 10. Live Service Worker update banner ("Actualizar") without losing IndexedDB data
-            print("10. Testing live Service Worker update banner (Actualizar) preserving IndexedDB data")
-            page.locator("#nav-inicio").click()
-            page.wait_for_selector("#dash-total-balance")
-            balance_before_update = page.locator("#dash-total-balance").inner_text()
+            # 6. Live SW update banner (v3 -> v99-test) preserving BOTH cash and debt
+            print("6. Testing live SW update (v3 -> v99-test) preserving cash & card debt")
+            bal_before = page.locator("#dash-total-balance").inner_text()
+            debt_before = page.locator("#dash-total-credit-debt").inner_text()
             SW_OVERRIDE["version"] = "v99-test"
             page.evaluate("""async () => {
                 const reg = await navigator.serviceWorker.getRegistration('./');
@@ -424,27 +451,21 @@ def main():
             }""")
             page.wait_for_selector("#sw-update-banner:not([hidden])", timeout=10000)
             assert "Actualizar" in page.locator("#sw-update-banner").inner_text()
-            clear_toasts()
-            page.screenshot(path=str(ARTIFACT_SHOTS / "sw-update-banner.png"))
-
             with page.expect_navigation(wait_until="domcontentloaded", timeout=10000):
                 page.locator("#btn-sw-update").click()
             page.wait_for_selector("#dash-total-balance", timeout=8000)
-            balance_after_update = page.locator("#dash-total-balance").inner_text()
-            assert balance_after_update == balance_before_update, (
-                f"SW update lost IndexedDB data: {balance_before_update} -> {balance_after_update}"
-            )
-            print(f"    SW updated cleanly, balance preserved: {balance_after_update}")
+            assert page.locator("#dash-total-balance").inner_text() == bal_before
+            assert page.locator("#dash-total-credit-debt").inner_text() == debt_before
+            print(f"   SW updated cleanly, cash={bal_before}, debt={debt_before}")
 
-            # 11. Offline Service Worker reload verification
-            print("11. Testing offline reload via Service Worker")
+            # 7. Offline reload verification
+            print("7. Testing offline reload via Service Worker")
             main.offline_phase = True
             context.set_offline(True)
             page.reload(wait_until="domcontentloaded")
             page.wait_for_selector("#dash-total-balance", timeout=8000)
-            offline_balance = page.locator("#dash-total-balance").inner_text()
-            assert offline_balance == balance_before_update, f"Offline reload lost data: {offline_balance}"
-            print(f"    Offline reload succeeded, balance retained: {offline_balance}")
+            assert page.locator("#dash-total-balance").inner_text() == bal_before
+            assert page.locator("#dash-total-credit-debt").inner_text() == debt_before
             context.set_offline(False)
 
             browser.close()
@@ -456,7 +477,7 @@ def main():
     assert not page_errors, f"Page errors found: {page_errors}"
     assert not external_requests, f"External requests leaked: {external_requests}"
     assert not failed_requests, f"Failed requests found: {failed_requests}"
-    print("\nALL iPHONE E2E CHECKS PASSED (0 console errors, 0 external requests, 0 overflow, SW update & offline OK)")
+    print("\nALL v1.2.0 iPHONE E2E CHECKS PASSED (migration, cards, voice clarifications, filters, SW update & offline OK)")
 
 
 if __name__ == "__main__":

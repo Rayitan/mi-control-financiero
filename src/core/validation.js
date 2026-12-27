@@ -203,8 +203,8 @@ export function validateBackupPayload(payload) {
 export function validateAccount(account, existingAccounts = [], { editingId = null } = {}) {
   const errors = [];
   const name = String(account?.name || '').trim();
-  if (!name || name.length > 32) {
-    errors.push('Ingresa un nombre válido (entre 1 y 32 caracteres).');
+  if (!name || name.length > 40) {
+    errors.push('Ingresa un nombre válido (entre 1 y 40 caracteres).');
   } else {
     const norm = normalizeText(name);
     if (!norm) {
@@ -212,6 +212,9 @@ export function validateAccount(account, existingAccounts = [], { editingId = nu
     } else if (existingAccounts.some((a) => a.id !== editingId && normalizeText(a.name) === norm)) {
       errors.push(`Ya existe una cuenta llamada "${name}".`);
     }
+  }
+  if (account?.kind !== undefined && account.kind !== 'asset' && account.kind !== 'credit') {
+    errors.push('Tipo de cuenta inválido.');
   }
   const initialBalance = Number(account?.initialBalance ?? 0);
   if (!Number.isFinite(initialBalance) || !Number.isInteger(initialBalance)) {

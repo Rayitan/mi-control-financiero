@@ -1,4 +1,5 @@
 import { DB_NAME, SCHEMA_VERSION } from '../core/constants.js';
+import { inferAccountKind } from './migrations.js';
 
 export const STORES = Object.freeze({
   TRANSACTIONS: 'transactions',
@@ -26,13 +27,21 @@ export function openDatabase() {
 
     req.onupgradeneeded = (event) => {
       const db = event.target.result;
+      const upgradeTx = event.target.transaction;
 
+      let txStore;
       if (!db.objectStoreNames.contains(STORES.TRANSACTIONS)) {
-        const txStore = db.createObjectStore(STORES.TRANSACTIONS, { keyPath: 'id' });
+        txStore = db.createObjectStore(STORES.TRANSACTIONS, { keyPath: 'id' });
         txStore.createIndex('date', 'date', { unique: false });
         txStore.createIndex('type', 'type', { unique: false });
         txStore.createIndex('categoryId', 'categoryId', { unique: false });
         txStore.createIndex('accountId', 'accountId', { unique: false });
+        txStore.createIndex('toAccountId', 'toAccountId', { unique: false });
+      } else {
+        txStore = upgradeTx.objectStore(STORES.TRANSACTIONS);
+        if (!txStore.indexNames.contains('toAccountId')) {
+          txStore.createIndex('toAccountId', 'toAccountId', { unique: false });
+        }
       }
 
       if (!db.objectStoreNames.contains(STORES.ACCOUNTS)) {
@@ -61,6 +70,24 @@ export function openDatabase() {
 
       if (!db.objectStoreNames.contains(STORES.SETTINGS)) {
         db.createObjectStore(STORES.SETTINGS, { keyPath: 'id' });
+      }
+
+      // v1 -> v2 in-place normalization preserving all existing records
+      if (event.oldVersion > 0 && event.oldVersion < 2 && db.objectStoreNames.contains(STORES.ACCOUNTS)) {
+        const accStore = upgradeTx.objectStore(STORES.ACCOUNTS);
+        const cursorReq = accStore.openCursor();
+        cursorReq.onsuccess = (e) => {
+          const cursor = e.target.result;
+          if (!cursor) return;
+          const val = cursor.value;
+          const next = {
+            ...val,
+            kind: inferAccountKind(val),
+            hidden: Boolean(val.hidden),
+          };
+          cursor.update(next);
+          cursor.continue();
+        };
       }
     };
 

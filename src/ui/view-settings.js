@@ -39,27 +39,40 @@ let categoryMgmtType = 'expense';
 
 function openAccountSheet(existing = null) {
   const isEditing = Boolean(existing);
+  let selectedKind = existing?.kind === 'credit' ? 'credit' : 'asset';
   let selectedColor = existing?.color || ACCOUNT_COLORS[0];
-  let selectedIcon = existing?.icon || 'wallet';
-  const initialVal = Math.round(Number(existing?.initialBalance) || 0);
+  let selectedIcon = existing?.icon || (selectedKind === 'credit' ? 'credit-card' : 'wallet');
+  let nameDraft = existing?.name || '';
+  const initialLedger = Math.round(Number(existing?.initialBalance) || 0);
+  let balDraft = selectedKind === 'credit'
+    ? (initialLedger < 0 ? formatInputDigitsCOP(String(Math.abs(initialLedger))) : '0')
+    : (initialLedger < 0 ? '-' + formatInputDigitsCOP(String(Math.abs(initialLedger))) : formatInputDigitsCOP(String(initialLedger)));
 
   const sheet = openSheet({
     id: 'account-sheet',
     title: isEditing ? `Editar cuenta: ${existing.name}` : 'Nueva cuenta',
-    subtitle: isEditing ? 'Renombra, cambia color, saldo inicial u oculta la cuenta' : 'Crea una cuenta adicional (ej: Bancolombia, Nu, PayPal)',
+    subtitle: isEditing ? 'Renombra, cambia tipo, color, saldo u oculta la cuenta' : 'Crea una cuenta bancaria, billetera o tarjeta de crédito',
     content: '',
   });
 
   const renderForm = () => {
+    const isCredit = selectedKind === 'credit';
     sheet.bodyEl.innerHTML = `
       <form id="account-form" class="form-stack">
         <div class="field">
-          <label class="field-label" for="af-name">Nombre</label>
-          <input id="af-name" type="text" maxlength="32" placeholder="Ej: Nu, Bancolombia, Ahorros" value="${escapeHtml(existing?.name || '')}" />
+          <span class="field-label">Tipo de cuenta</span>
+          <div class="segmented cols-2">
+            <button type="button" class="seg-btn ${!isCredit ? 'is-active' : ''}" data-acc-kind="asset">Cuenta / Efectivo</button>
+            <button type="button" class="seg-btn ${isCredit ? 'is-active' : ''}" data-acc-kind="credit">Tarjeta de crédito</button>
+          </div>
         </div>
         <div class="field">
-          <label class="field-label" for="af-balance">Saldo inicial (COP, admite negativo)</label>
-          <input id="af-balance" type="text" inputmode="text" placeholder="0" value="${escapeHtml(initialVal < 0 ? '-' + formatInputDigitsCOP(String(Math.abs(initialVal))) : formatInputDigitsCOP(String(initialVal)))}" />
+          <label class="field-label" for="af-name">Nombre</label>
+          <input id="af-name" type="text" maxlength="40" placeholder="${isCredit ? 'Ej: Tarjeta Visa, Tarjeta Rappi' : 'Ej: Daviplata, Lulo Bank, Ahorros'}" value="${escapeHtml(nameDraft)}" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="af-balance">${isCredit ? 'Deuda inicial (COP, sin signo)' : 'Saldo inicial (COP, admite negativo)'}</label>
+          <input id="af-balance" type="text" inputmode="${isCredit ? 'numeric' : 'text'}" placeholder="0" value="${escapeHtml(balDraft)}" />
         </div>
         <div class="field">
           <span class="field-label">Color</span>
@@ -92,6 +105,20 @@ function openAccountSheet(existing = null) {
         ` : ''}
       </form>
     `;
+
+    sheet.bodyEl.querySelector('#af-name')?.addEventListener('input', (e) => { nameDraft = e.target.value; });
+    sheet.bodyEl.querySelector('#af-balance')?.addEventListener('input', (e) => { balDraft = e.target.value; });
+
+    sheet.bodyEl.querySelectorAll('[data-acc-kind]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const nextKind = btn.getAttribute('data-acc-kind');
+        if (nextKind === selectedKind) return;
+        selectedKind = nextKind;
+        if (selectedKind === 'credit' && selectedIcon === 'wallet') selectedIcon = 'credit-card';
+        if (selectedKind === 'asset' && selectedIcon === 'credit-card') selectedIcon = 'wallet';
+        renderForm();
+      });
+    });
 
     sheet.bodyEl.querySelectorAll('[data-acc-color]').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -130,14 +157,20 @@ function openAccountSheet(existing = null) {
       const balRaw = sheet.bodyEl.querySelector('#af-balance').value.trim();
       const parsedBal = balRaw === '' ? 0 : parseSignedCOPInput(balRaw);
       if (Number.isNaN(parsedBal)) {
-        errEl.textContent = 'Ingresa un saldo inicial entero válido (ej: 250.000 o -50.000).';
+        errEl.textContent = selectedKind === 'credit'
+          ? 'Ingresa una deuda inicial entera válida (ej: 250.000).'
+          : 'Ingresa un saldo inicial entero válido (ej: 250.000 o -50.000).';
         errEl.hidden = false;
         return;
       }
 
+      const ledgerInitial = selectedKind === 'credit'
+        ? -Math.abs(parsedBal)
+        : parsedBal;
+
       const res = isEditing
-        ? await updateAccount(existing.id, { name: nameVal, color: selectedColor, icon: selectedIcon, initialBalance: parsedBal })
-        : await createAccount({ name: nameVal, color: selectedColor, icon: selectedIcon, initialBalance: parsedBal });
+        ? await updateAccount(existing.id, { name: nameVal, kind: selectedKind, color: selectedColor, icon: selectedIcon, initialBalance: ledgerInitial })
+        : await createAccount({ name: nameVal, kind: selectedKind, color: selectedColor, icon: selectedIcon, initialBalance: ledgerInitial });
 
       if (res.status === 'saved') {
         sheet.close({ silent: true });
@@ -301,18 +334,25 @@ export function renderSettings(container, state) {
   const online = typeof navigator !== 'undefined' ? navigator.onLine : true;
   const persistUi = formatStorageStatus(state.storagePersistence);
 
-  const accountRows = state.accounts.map((acc) => `
-    <button type="button" class="settings-row settings-row-btn ${acc.hidden ? 'is-hidden-item' : ''}" data-edit-acc="${escapeHtml(acc.id)}">
-      <span class="tx-icon" style="width:34px;height:34px;border-radius:11px;background:${escapeHtml(acc.color)}1C;color:${escapeHtml(acc.color)}">
-        ${icon(acc.icon || 'wallet', { size: 17 })}
-      </span>
-      <div class="settings-row-info">
-        <div class="settings-row-title">${escapeHtml(acc.name)} ${acc.hidden ? '<span class="badge badge-muted">Oculta</span>' : ''}</div>
-        <div class="settings-row-sub amount">Saldo inicial: ${escapeHtml(formatCOP(acc.initialBalance || 0, { masked }))}</div>
-      </div>
-      ${icon('chevron-right', { size: 17 })}
-    </button>
-  `).join('');
+  const accountRows = state.accounts.map((acc) => {
+    const isCredit = acc.kind === 'credit';
+    const rawInit = Math.round(Number(acc.initialBalance) || 0);
+    const subLabel = isCredit
+      ? `Deuda inicial: ${formatCOP(Math.max(0, -rawInit), { masked })}`
+      : `Saldo inicial: ${formatCOP(rawInit, { masked })}`;
+    return `
+      <button type="button" class="settings-row settings-row-btn ${acc.hidden ? 'is-hidden-item' : ''}" data-edit-acc="${escapeHtml(acc.id)}">
+        <span class="tx-icon" style="width:34px;height:34px;border-radius:11px;background:${escapeHtml(acc.color)}1C;color:${escapeHtml(acc.color)}">
+          ${icon(acc.icon || (isCredit ? 'credit-card' : 'wallet'), { size: 17 })}
+        </span>
+        <div class="settings-row-info">
+          <div class="settings-row-title">${escapeHtml(acc.name)} ${isCredit ? '<span class="badge badge-warning">Tarjeta</span>' : ''} ${acc.hidden ? '<span class="badge badge-muted">Oculta</span>' : ''}</div>
+          <div class="settings-row-sub amount">${escapeHtml(subLabel)}</div>
+        </div>
+        ${icon('chevron-right', { size: 17 })}
+      </button>
+    `;
+  }).join('');
 
   const filteredCats = state.categories.filter((c) => c.type === categoryMgmtType);
   const categoryRows = filteredCats.map((cat) => `
@@ -559,7 +599,11 @@ export function renderSettings(container, state) {
       }
       await reg.update();
       if (reg.waiting) {
+        const banner = document.getElementById('sw-update-banner');
+        if (banner) banner.hidden = false;
         showToast('Hay una actualización lista arriba: toca "Actualizar"', { type: 'success' });
+      } else if (reg.installing) {
+        showToast('Descargando nueva versión... aparecerá el aviso "Actualizar" arriba.');
       } else {
         showToast('Ya tienes la versión más reciente');
       }

@@ -7,8 +7,9 @@ import { showToast } from './toast.js';
 
 export function renderTxRowHTML(tx, { accountsMap, categoriesMap, masked = false } = {}) {
   const isTransfer = tx.type === 'transfer';
+  const isCardPayment = isTransfer && accountsMap[tx.toAccountId]?.kind === 'credit';
   const cat = isTransfer
-    ? { name: 'Transferencia', color: '#2563EB', icon: 'transfer' }
+    ? { name: isCardPayment ? 'Pago tarjeta' : 'Transferencia', color: isCardPayment ? '#7C3AED' : '#2563EB', icon: isCardPayment ? 'credit-card' : 'transfer' }
     : (categoriesMap[tx.categoryId] || { name: 'Sin categoría', color: '#64748B', icon: 'tag' });
 
   const srcName = accountsMap[tx.accountId]?.name || tx.accountId;
@@ -38,12 +39,13 @@ export function openTransactionActions(tx, { onEdit, onDuplicate, masked = false
   if (!tx) return;
   const { accountsMap, categoriesMap } = getMaps();
   const isTransfer = tx.type === 'transfer';
+  const isCardPayment = isTransfer && accountsMap[tx.toAccountId]?.kind === 'credit';
   const cat = isTransfer
-    ? { name: 'Transferencia', color: '#2563EB', icon: 'transfer' }
+    ? { name: isCardPayment ? 'Pago tarjeta' : 'Transferencia', color: isCardPayment ? '#7C3AED' : '#2563EB', icon: isCardPayment ? 'credit-card' : 'transfer' }
     : (categoriesMap[tx.categoryId] || { name: 'Sin categoría', color: '#64748B', icon: 'tag' });
   const srcName = accountsMap[tx.accountId]?.name || tx.accountId;
   const dstName = isTransfer ? (accountsMap[tx.toAccountId]?.name || tx.toAccountId) : '';
-  const typeLabel = tx.type === 'income' ? 'Ingreso' : tx.type === 'expense' ? 'Gasto' : 'Transferencia';
+  const typeLabel = tx.type === 'income' ? 'Ingreso' : tx.type === 'expense' ? 'Gasto' : (isCardPayment ? 'Pago tarjeta' : 'Transferencia');
   const amountClass = tx.type === 'income' ? 'text-income' : tx.type === 'expense' ? 'text-expense' : 'text-transfer';
 
   const sheet = openSheet({
