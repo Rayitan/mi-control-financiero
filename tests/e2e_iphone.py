@@ -35,10 +35,7 @@ from playwright.sync_api import sync_playwright
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SUBPATH = "/mi-control-financiero"
 ARTIFACT_SHOTS = Path(
-    os.environ.get(
-        "MIS_FINANZAS_SHOTS_DIR",
-        "/home/antigravity/.gemini/jetski/brain/v1/default/jetski_remote_agents_3p_devbox/ad72e211-5556-4737-a6e3-4f49b46107e2/scratch/screenshots",
-    )
+    os.environ.get("MIS_FINANZAS_SHOTS_DIR", "/tmp/mis-finanzas-e2e-shots")
 )
 
 mimetypes.add_type("application/manifest+json", ".webmanifest")
@@ -440,8 +437,8 @@ def main():
             assert page.locator("#dash-total-credit-debt").inner_text() == "$210.000"  # 120k + 40k + 50k
             assert page.locator("#dash-total-balance").inner_text() == "$298.500"     # 300k - 1.5k
 
-            # 6. Live SW update banner (v3 -> v99-test) preserving BOTH cash and debt
-            print("6. Testing live SW update (v3 -> v99-test) preserving cash & card debt")
+            # 6. Live SW update banner (v4 -> v99-test) preserving BOTH cash and debt
+            print("6. Testing live SW update (v4 -> v99-test) preserving cash & card debt")
             bal_before = page.locator("#dash-total-balance").inner_text()
             debt_before = page.locator("#dash-total-credit-debt").inner_text()
             SW_OVERRIDE["version"] = "v99-test"
@@ -469,6 +466,11 @@ def main():
             context.set_offline(False)
 
             browser.close()
+
+            # 8. WebKit iPhone checks (375x667 & 390x844)
+            webkit_browser = p.webkit.launch()
+            run_webkit_iphone_checks(webkit_browser, base_url)
+            webkit_browser.close()
     finally:
         SW_OVERRIDE["version"] = None
         server.shutdown()
@@ -477,7 +479,332 @@ def main():
     assert not page_errors, f"Page errors found: {page_errors}"
     assert not external_requests, f"External requests leaked: {external_requests}"
     assert not failed_requests, f"Failed requests found: {failed_requests}"
-    print("\nALL v1.2.0 iPHONE E2E CHECKS PASSED (migration, cards, voice clarifications, filters, SW update & offline OK)")
+    print("\nALL v1.2.1 CHROMIUM + WEBKIT iPHONE E2E CHECKS PASSED")
+
+
+def assert_webkit_geometry(page, label: str):
+    report = page.evaluate("""() => {
+      const vw = window.innerWidth;
+      const sw = document.documentElement.scrollWidth;
+      const problems = [];
+      if (sw > vw) {
+        problems.push(`horizontal overflow: scrollWidth=${sw} > innerWidth=${vw}`);
+      }
+
+      document.querySelectorAll('.sheet').forEach((sheet, i) => {
+        const sr = sheet.getBoundingClientRect();
+        if (sr.width === 0 || sr.height === 0) return;
+        if (sr.width > vw + 1 || sr.left < -1 || sr.right > vw + 1) {
+          problems.push(`sheet[${i}] out of viewport: left=${sr.left} right=${sr.right} vw=${vw}`);
+        }
+        const closeBtn = sheet.querySelector('.sheet-close-btn');
+        if (closeBtn) {
+          const cr = closeBtn.getBoundingClientRect();
+          if (Math.abs(cr.width - cr.height) > 1) {
+            problems.push(`sheet[${i}] close button deformed: w=${cr.width} h=${cr.height}`);
+          }
+        }
+      });
+
+      document.querySelectorAll('.sheet-body').forEach((sb, i) => {
+        const sr = sb.getBoundingClientRect();
+        if (sr.width === 0 || sr.height === 0) return;
+        if (sb.scrollWidth > sb.clientWidth + 1) {
+          problems.push(`sheet-body[${i}] horizontal scroll: scrollW=${sb.scrollWidth} > clientW=${sb.clientWidth}`);
+        }
+      });
+
+      document.querySelectorAll('input[type="date"], select').forEach((el) => {
+        const r = el.getBoundingClientRect();
+        if (r.width === 0 || r.height === 0) return;
+        const parent = el.parentElement;
+        const pr = parent ? parent.getBoundingClientRect() : null;
+        const desc = `${el.tagName}${el.id ? '#' + el.id : ''}[${el.type || 'select'}]`;
+        if (r.left < -1 || r.right > vw + 1) {
+          problems.push(`${desc} out of viewport: left=${r.left.toFixed(1)} right=${r.right.toFixed(1)} vw=${vw}`);
+        }
+        if (pr && (r.width > pr.width + 1 || r.right > pr.right + 1)) {
+          problems.push(`${desc} overflows parent: w=${r.width.toFixed(1)} pw=${pr.width.toFixed(1)}`);
+        }
+        if (r.height < 44 || r.height > 48) {
+          problems.push(`${desc} unexpected height: ${r.height.toFixed(1)}px`);
+        }
+      });
+
+      document.querySelectorAll('.field-row-2').forEach((row, idx) => {
+        const ctrls = [...row.querySelectorAll('input[type="date"], input[type="text"], select')]
+          .filter((el) => {
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0 && !el.closest('[hidden]');
+          });
+        if (ctrls.length === 2) {
+          const h0 = ctrls[0].getBoundingClientRect().height;
+          const h1 = ctrls[1].getBoundingClientRect().height;
+          if (Math.abs(h0 - h1) > 2) {
+            problems.push(`field-row-2[${idx}] mismatched heights: ${h0.toFixed(1)} vs ${h1.toFixed(1)}`);
+          }
+        }
+      });
+
+      document.querySelectorAll('.search-input').forEach((el) => {
+        const pl = parseFloat(getComputedStyle(el).paddingLeft);
+        if (pl < 34) problems.push(`search-input paddingLeft too small: ${pl}px`);
+      });
+
+      document.querySelectorAll('.amount-input-big, .signed-input-field').forEach((el) => {
+        const bw = parseFloat(getComputedStyle(el).borderTopWidth);
+        if (bw > 0) problems.push(`${el.id || el.className} should not have inner border: ${bw}px`);
+      });
+
+      return problems;
+    }""")
+    assert not report, f"WebKit geometry issues on {label}: {report}"
+
+
+def assert_strict_numeric_field(page, selector: str, mode: str = "cop", max_digits: int = 12):
+    el = page.locator(selector)
+    el.wait_for(state="visible", timeout=5000)
+    attrs = page.evaluate("""(sel) => {
+      const i = document.querySelector(sel);
+      return {
+        type: i.getAttribute('type'),
+        inputmode: i.getAttribute('inputmode'),
+        pattern: i.getAttribute('pattern'),
+      };
+    }""", selector)
+    assert attrs["type"] == "text", f"{selector} must be type=text, got {attrs}"
+    assert attrs["inputmode"] == "numeric", f"{selector} must be inputmode=numeric, got {attrs}"
+    assert attrs["pattern"] == "[0-9]*", f"{selector} must be pattern=[0-9]*, got {attrs}"
+
+    # Clear and test keyboard typing letters/symbols mixed with digits
+    el.fill("")
+    el.click()
+    sample = "abc-$12,3x" if max_digits >= 3 else "a1b-2c3"
+    page.keyboard.type(sample)
+    typed = el.input_value()
+    expected_typed = "123" if mode == "cop" else ("12" if max_digits == 2 else "123")
+    assert typed == expected_typed, f"{selector} keyboard filter failed: got {typed!r}, expected {expected_typed!r}"
+
+    # Test paste event with letters & symbols
+    paste_text = "COP $45.678abc" if max_digits >= 5 else "x9y0z"
+    expected_paste = "45.678" if (mode == "cop" and max_digits >= 5) else ("90" if max_digits == 2 else "45678")
+    el.fill("")
+    page.evaluate("""([sel, txt]) => {
+      const i = document.querySelector(sel);
+      i.focus();
+      const dt = new DataTransfer();
+      dt.setData('text/plain', txt);
+      const ev = new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt });
+      i.dispatchEvent(ev);
+    }""", [selector, paste_text])
+    pasted = el.input_value()
+    assert pasted == expected_paste, f"{selector} paste filter failed: got {pasted!r}, expected {expected_paste!r}"
+
+    # Test paste with zero digits keeps previous value
+    page.evaluate("""(sel) => {
+      const i = document.querySelector(sel);
+      const dt = new DataTransfer();
+      dt.setData('text/plain', 'abc-+$');
+      const ev = new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt });
+      i.dispatchEvent(ev);
+    }""", selector)
+    assert el.input_value() == expected_paste, f"{selector} symbol-only paste changed value to {el.input_value()!r}"
+
+    # Test synthetic dictation (beforeinput + compositionend + input)
+    dict_text = "son 1.500 pesos" if max_digits >= 4 else "dia 15!"
+    expected_dict = "1.500" if (mode == "cop" and max_digits >= 4) else "15"
+    el.fill("")
+    page.evaluate("""([sel, txt]) => {
+      const i = document.querySelector(sel);
+      i.focus();
+      const be = new InputEvent('beforeinput', { bubbles: true, cancelable: true, inputType: 'insertText', data: txt });
+      const allowed = i.dispatchEvent(be);
+      if (allowed) {
+        i.value = txt;
+        i.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: txt }));
+        i.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+    }""", [selector, dict_text])
+    dictated = el.input_value()
+    assert dictated == expected_dict, f"{selector} dictation filter failed: got {dictated!r}, expected {expected_dict!r}"
+
+
+def run_webkit_iphone_checks(webkit_browser, base_url: str):
+    print("8. Running WebKit iPhone E2E checks (375x667 & 390x844)")
+    for label, vp in (("375x667", {"width": 375, "height": 667}), ("390x844", {"width": 390, "height": 844})):
+        context = webkit_browser.new_context(
+            viewport=vp,
+            device_scale_factor=2,
+            is_mobile=True,
+            has_touch=True,
+            timezone_id="America/Bogota",
+            locale="es-CO",
+        )
+        context.add_init_script("delete window.SpeechRecognition; delete window.webkitSpeechRecognition;")
+        page = context.new_page()
+        page.set_default_timeout(7000)
+        wk_errors = []
+        page.on("pageerror", lambda e: wk_errors.append(str(e)))
+        page.on("console", lambda m: wk_errors.append(m.text) if m.type == "error" else None)
+
+        page.goto(base_url, wait_until="networkidle")
+        page.wait_for_selector("#dash-total-balance")
+        assert_webkit_geometry(page, f"dashboard-{label}")
+
+        # 8a. Manual QuickAdd: numeric guard + "+ Nueva categoría" stacked over #quick-add-sheet
+        page.locator("#nav-add").click()
+        page.wait_for_selector("#qa-amount")
+        page.wait_for_timeout(250)
+        assert_strict_numeric_field(page, "#qa-amount", mode="cop", max_digits=12)
+        page.fill("#qa-amount", "12345")
+        page.fill("#qa-note", "Arena Michi")
+        page.select_option("#qa-account", "tc_bancolombia")
+        assert_webkit_geometry(page, f"quick-add-manual-{label}")
+
+        page.locator("#qa-add-category").click()
+        page.wait_for_selector("#category-sheet")
+        page.wait_for_timeout(250)
+        # Lower sheet must still be present (stacked)
+        assert page.locator("#quick-add-sheet").is_visible(), "Quick add sheet closed when opening category sheet"
+        assert_webkit_geometry(page, f"category-stacked-{label}")
+        page.fill("#cf-name", "Mascotas")
+        page.locator("#cf-save-btn").click()
+        page.wait_for_selector("#category-sheet", state="detached")
+        # Amount, note preserved and new category selected
+        assert page.locator("#qa-amount").input_value() == "12.345"
+        assert page.locator("#qa-note").input_value() == "Arena Michi"
+        selected_cat_text = page.locator("#qa-cat-grid .cat-tile.is-selected").inner_text()
+        assert "Mascotas" in selected_cat_text, f"New category not auto-selected: {selected_cat_text}"
+        if label == "375x667":
+            page.screenshot(path=str(ARTIFACT_SHOTS / "wk-quick-add-new-cat-375.png"))
+        page.locator("#qa-save-btn").click()
+        page.wait_for_selector("#quick-add-sheet", state="detached")
+
+        # Transfer mode geometry check
+        page.locator("#nav-add").click()
+        page.locator('[data-type-pick="transfer"]').click()
+        page.wait_for_selector("#qa-to-account")
+        page.wait_for_timeout(200)
+        assert_webkit_geometry(page, f"quick-add-transfer-{label}")
+
+        # 8b. Voice preview: slang & sub-1000 miles + numeric guard without losing focus
+        page.locator("#qa-mode-voice").click()
+        page.fill("#voice-text-input", "gasté 3 en bus")
+        page.locator("#voice-parse-btn").click()
+        page.wait_for_selector('[data-draft-field="amount"][data-idx="0"]')
+        assert page.locator('[data-draft-field="amount"][data-idx="0"]').input_value() == "3.000"
+
+        page.fill("#voice-text-input", "250 luquitas en mercado con Nequi")
+        page.locator("#voice-parse-btn").click()
+        assert page.locator('[data-draft-field="amount"][data-idx="0"]').input_value() == "250.000"
+
+        page.fill("#voice-text-input", "250 barras de mercado con la tarjeta Bancolombia")
+        page.locator("#voice-parse-btn").click()
+        assert page.locator('[data-draft-field="amount"][data-idx="0"]').input_value() == "250.000"
+        assert_strict_numeric_field(page, '[data-draft-field="amount"][data-idx="0"]', mode="cop", max_digits=12)
+        assert_webkit_geometry(page, f"quick-add-voice-{label}")
+        page.locator("#quick-add-sheet .sheet-close-btn").click()
+        page.wait_for_selector("#quick-add-sheet", state="detached")
+
+        # 8c. Historial custom empty & filled date pickers
+        page.locator("#nav-historial").click()
+        page.locator('[data-hist-date="custom"]').click()
+        page.wait_for_selector("#hist-date-from")
+        assert_webkit_geometry(page, f"historial-dates-empty-{label}")
+        page.fill("#hist-date-from", "2026-12-01")
+        page.fill("#hist-date-to", "2026-12-31")
+        assert_webkit_geometry(page, f"historial-dates-filled-{label}")
+        if label == "375x667":
+            page.screenshot(path=str(ARTIFACT_SHOTS / "wk-historial-dates-375.png"))
+
+        # 8d. Presupuesto, Metas, Abono, Pagos fijos numeric guards & geometry
+        page.locator("#nav-presupuesto").click()
+        page.locator("#btn-add-budget").click()
+        page.wait_for_selector("#bf-limit")
+        assert_strict_numeric_field(page, "#bf-limit", mode="cop", max_digits=12)
+        assert_webkit_geometry(page, f"budget-sheet-{label}")
+        page.locator(".sheet-close-btn").click()
+        page.wait_for_timeout(260)
+
+        page.locator('[data-budget-sec="metas"]').click()
+        page.locator("#btn-add-goal").click()
+        page.wait_for_selector("#gf-target")
+        assert_strict_numeric_field(page, "#gf-target", mode="cop", max_digits=12)
+        assert_strict_numeric_field(page, "#gf-saved", mode="cop", max_digits=12)
+        assert_webkit_geometry(page, f"goal-sheet-{label}")
+        page.fill("#gf-name", "Viaje")
+        page.fill("#gf-target", "500000")
+        page.fill("#gf-saved", "50000")
+        page.locator("#goal-form button[type='submit']").click()
+        page.wait_for_selector("#goal-form", state="detached")
+
+        page.locator("[data-contrib-goal]").first.click()
+        page.wait_for_selector("#cf-amount")
+        assert_strict_numeric_field(page, "#cf-amount", mode="cop", max_digits=12)
+        assert_webkit_geometry(page, f"contrib-sheet-{label}")
+        page.locator(".sheet-close-btn").click()
+        page.wait_for_timeout(260)
+
+        page.locator('[data-budget-sec="pagos"]').click()
+        page.locator("#btn-add-rec").click()
+        page.wait_for_selector("#rf-amount")
+        assert_strict_numeric_field(page, "#rf-amount", mode="cop", max_digits=12)
+        assert_strict_numeric_field(page, "#rf-day", mode="int", max_digits=2)
+        assert_strict_numeric_field(page, "#rf-notify", mode="int", max_digits=2)
+        assert_webkit_geometry(page, f"recurring-sheet-{label}")
+        page.locator(".sheet-close-btn").click()
+        page.wait_for_timeout(260)
+
+        # 8e. Ajustes: negative initial balance via +/- button & long custom credit card name
+        page.locator("#nav-ajustes").click()
+        page.locator("#btn-add-account").click()
+        page.wait_for_selector("#af-balance-sign")
+        assert_strict_numeric_field(page, "#af-balance", mode="cop", max_digits=12)
+        page.fill("#af-name", "Sobregiro")
+        page.fill("#af-balance", "20000")
+        page.locator("#af-balance-sign").click()
+        assert page.locator("#af-balance-sign").get_attribute("aria-pressed") == "true"
+        assert page.locator("#af-balance-prefix").inner_text() == "-$"
+        assert_webkit_geometry(page, f"account-signed-{label}")
+        if label == "375x667":
+            page.screenshot(path=str(ARTIFACT_SHOTS / "wk-account-signed-375.png"))
+        page.locator("#af-save-btn").click()
+        page.wait_for_selector("#account-sheet", state="detached")
+
+        # Create long credit card name and verify no truncation on Inicio
+        page.locator("#btn-add-account").click()
+        page.locator('[data-acc-kind="credit"]').click()
+        page.wait_for_selector("#af-balance")
+        assert page.locator("#af-balance-sign").count() == 0, "Credit card debt must not show +/- button"
+        assert_strict_numeric_field(page, "#af-balance", mode="cop", max_digits=12)
+        page.fill("#af-name", "Tarjeta de crédito Banco de Bogotá")
+        page.fill("#af-balance", "10000")
+        page.locator("#af-save-btn").click()
+        page.wait_for_selector("#account-sheet", state="detached")
+
+        # Verify negative asset balance (-$20.000) & full card names on Dashboard
+        page.locator("#nav-inicio").click()
+        page.wait_for_selector("#dash-total-balance")
+        assert page.locator("#dash-total-balance").inner_text() == "-$20.000", (
+            f"Expected -$20.000 after +/- balance, got {page.locator('#dash-total-balance').inner_text()}"
+        )
+        assert_webkit_geometry(page, f"dashboard-final-{label}")
+        trunc = page.evaluate("""() => {
+          const bad = [];
+          document.querySelectorAll('#dash-credit-cards .credit-card-name, #dash-payment-method-chart .pm-row-name, .accounts-strip .account-pill-head span:last-child').forEach((el) => {
+            if (el.scrollWidth > el.clientWidth + 1 || el.scrollHeight > el.clientHeight + 1) {
+              bad.push({ text: el.textContent.trim(), sw: el.scrollWidth, cw: el.clientWidth, sh: el.scrollHeight, ch: el.clientHeight });
+            }
+          });
+          return bad;
+        }""")
+        assert not trunc, f"Truncated card/account names on Inicio ({label}): {trunc}"
+        if label == "375x667":
+            page.screenshot(path=str(ARTIFACT_SHOTS / "wk-dashboard-fullnames-375.png"), full_page=True)
+
+        assert not wk_errors, f"WebKit errors ({label}): {wk_errors}"
+        print(f"   WebKit {label} PASSED")
+        context.close()
 
 
 if __name__ == "__main__":

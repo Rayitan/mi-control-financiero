@@ -1,4 +1,4 @@
-const CACHE_VERSION = 'v3';
+const CACHE_VERSION = 'v4';
 const CACHE_NAME = `mis-finanzas-${CACHE_VERSION}`;
 
 const PRECACHE_ASSETS = [
@@ -32,6 +32,7 @@ const PRECACHE_ASSETS = [
   './src/ui/icons.js',
   './src/ui/toast.js',
   './src/ui/sheet.js',
+  './src/ui/numeric-input.js',
   './src/ui/charts.js',
   './src/ui/file-utils.js',
   './src/ui/tx-row.js',

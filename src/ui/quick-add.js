@@ -12,8 +12,10 @@ import {
   toggleAccountHidden,
 } from '../services/state.js';
 import { escapeHtml, icon } from './icons.js';
+import { bindNumericInput } from './numeric-input.js';
 import { confirmDialog, openSheet } from './sheet.js';
 import { showToast } from './toast.js';
+import { openCategorySheet } from './view-settings.js';
 
 const VOICE_QUICK_AMOUNTS = [2000, 5000, 10000, 15000, 20000, 50000, 100000];
 
@@ -207,7 +209,10 @@ export function openQuickAddSheet({
 
       const categoryMarkup = txType === 'transfer' ? '' : `
         <div class="field">
-          <span class="field-label">Categoría</span>
+          <div class="field-header-row">
+            <span class="field-label">Categoría</span>
+            <button type="button" class="btn btn-soft btn-xs qa-new-cat-btn" id="qa-add-category">+ Nueva categoría</button>
+          </div>
           <div class="category-grid" id="qa-cat-grid">
             ${filteredCategories.map((c) => `
               <button type="button" class="cat-tile ${selectedCategoryId === c.id ? 'is-selected' : ''}" data-cat-pick="${escapeHtml(c.id)}">
@@ -239,7 +244,11 @@ export function openQuickAddSheet({
                 class="amount-input-big"
                 type="text"
                 inputmode="numeric"
+                pattern="[0-9]*"
                 autocomplete="off"
+                autocorrect="off"
+                autocapitalize="off"
+                spellcheck="false"
                 placeholder="0"
                 value="${escapeHtml(formatInputDigitsCOP(amountValue))}"
                 aria-describedby="qa-amount-error"
@@ -461,7 +470,7 @@ export function openQuickAddSheet({
           </div>
           <div class="field">
             <label class="field-label">Monto COP</label>
-            <input type="text" inputmode="numeric" data-draft-field="amount" data-idx="${idx}" placeholder="0" value="${escapeHtml(item.amount ? formatInputDigitsCOP(String(item.amount)) : '')}" />
+            <input type="text" inputmode="numeric" pattern="[0-9]*" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" data-draft-field="amount" data-idx="${idx}" placeholder="0" value="${escapeHtml(item.amount ? formatInputDigitsCOP(String(item.amount)) : '')}" />
           </div>
         </div>
         <div class="field-row-2">
@@ -476,7 +485,10 @@ export function openQuickAddSheet({
             </div>
           ` : `
             <div class="field">
-              <label class="field-label">Categoría</label>
+              <div class="field-header-row">
+                <label class="field-label">Categoría</label>
+                <button type="button" class="card-link qa-draft-new-cat-btn" data-draft-add-category="${idx}" aria-label="Nueva categoría">+ Nueva</button>
+              </div>
               <select data-draft-field="categoryId" data-idx="${idx}">${catOptions}</select>
             </div>
             <div class="field">
@@ -523,11 +535,23 @@ export function openQuickAddSheet({
     const amountError = sheet.bodyEl.querySelector('#qa-amount-error');
     const saveBtn = sheet.bodyEl.querySelector('#qa-save-btn');
 
-    amtInput?.addEventListener('input', () => {
-      const digits = amtInput.value.replace(/\D+/g, '');
-      amountValue = digits;
-      amtInput.value = formatInputDigitsCOP(digits);
-      amountError.hidden = true;
+    bindNumericInput(amtInput, {
+      mode: 'cop',
+      maxDigits: 12,
+      onChange: (digits) => {
+        amountValue = digits;
+        if (amountError) amountError.hidden = true;
+      },
+    });
+
+    sheet.bodyEl.querySelector('#qa-add-category')?.addEventListener('click', () => {
+      openCategorySheet(txType, null, {
+        stack: true,
+        onSaved: (cat) => {
+          if (cat?.id) selectedCategoryId = cat.id;
+          render();
+        },
+      });
     });
 
     noteInput?.addEventListener('input', () => { noteValue = noteInput.value; });
@@ -815,21 +839,51 @@ export function openQuickAddSheet({
       });
     });
 
+    sheet.bodyEl.querySelectorAll('[data-draft-add-category]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const idx = Number(btn.getAttribute('data-draft-add-category'));
+        const draft = parsedDrafts[idx];
+        if (!draft || draft.type === 'transfer') return;
+        openCategorySheet(draft.type, null, {
+          stack: true,
+          onSaved: (cat) => {
+            if (cat?.id) draft.categoryId = cat.id;
+            render();
+          },
+        });
+      });
+    });
+
     sheet.bodyEl.querySelectorAll('[data-draft-field]').forEach((field) => {
       const idx = Number(field.getAttribute('data-idx'));
       const key = field.getAttribute('data-draft-field');
+      if (key === 'amount') {
+        bindNumericInput(field, {
+          mode: 'cop',
+          maxDigits: 12,
+          onChange: (digits) => {
+            const draft = parsedDrafts[idx];
+            if (!draft) return;
+            draft.amount = digits ? Number(digits) : null;
+            draft.needsAmount = !draft.amount;
+            const promptEl = sheet.bodyEl.querySelector(`[data-amount-prompt="${idx}"]`);
+            if (promptEl) promptEl.hidden = Boolean(draft.amount);
+            const cardEl = sheet.bodyEl.querySelector(`[data-draft-idx="${idx}"]`);
+            cardEl?.querySelectorAll('.preview-card-head .badge-danger').forEach((badge) => {
+              if (badge.textContent.trim() === 'Falta monto') {
+                badge.hidden = Boolean(draft.amount);
+              }
+            });
+          },
+        });
+        return;
+      }
+
       const eventName = field.tagName === 'SELECT' || field.type === 'date' ? 'change' : 'input';
       field.addEventListener(eventName, () => {
         const draft = parsedDrafts[idx];
         if (!draft) return;
-        if (key === 'amount') {
-          const digits = field.value.replace(/\D+/g, '');
-          draft.amount = digits ? Number(digits) : null;
-          draft.needsAmount = !draft.amount;
-          field.value = formatInputDigitsCOP(digits);
-          const promptEl = sheet.bodyEl.querySelector(`[data-amount-prompt="${idx}"]`);
-          if (draft.amount && promptEl) render();
-        } else if (key === 'type') {
+        if (key === 'type') {
           draft.type = field.value;
           if (draft.type === 'transfer') {
             draft.categoryId = TRANSFER_CATEGORY_ID;

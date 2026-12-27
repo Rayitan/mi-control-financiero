@@ -19,6 +19,7 @@ import {
   toggleRecurringActive,
 } from '../services/state.js';
 import { escapeHtml, icon } from './icons.js';
+import { bindNumericInput } from './numeric-input.js';
 import { confirmDialog, openSheet } from './sheet.js';
 import { showToast } from './toast.js';
 
@@ -44,7 +45,7 @@ function openBudgetSheet(state, existing = null) {
     title: existing ? 'Editar presupuesto' : 'Nuevo presupuesto mensual',
     subtitle: 'Aplica cada mes y alerta al 80 % y al 100 %',
     content: `
-      <form id="budget-form" class="form-stack">
+      <form id="budget-form" class="form-stack" novalidate>
         <div class="field">
           <label class="field-label" for="bf-cat">Categoría de gasto</label>
           <select id="bf-cat" ${existing ? 'disabled' : ''}>
@@ -55,7 +56,7 @@ function openBudgetSheet(state, existing = null) {
         </div>
         <div class="field">
           <label class="field-label" for="bf-limit">Límite mensual (COP)</label>
-          <input id="bf-limit" type="text" inputmode="numeric" placeholder="Ej: 400.000" value="${escapeHtml(existing ? formatInputDigitsCOP(String(existing.monthlyLimit)) : '')}" />
+          <input id="bf-limit" type="text" inputmode="numeric" pattern="[0-9]*" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="Ej: 400.000" value="${escapeHtml(existing ? formatInputDigitsCOP(String(existing.monthlyLimit)) : '')}" />
         </div>
         <p class="field-error" id="bf-error" hidden></p>
         <button type="submit" class="btn btn-primary btn-block mt-2">Guardar presupuesto</button>
@@ -64,9 +65,7 @@ function openBudgetSheet(state, existing = null) {
   });
 
   const limitInput = sheet.bodyEl.querySelector('#bf-limit');
-  limitInput?.addEventListener('input', () => {
-    limitInput.value = formatInputDigitsCOP(limitInput.value);
-  });
+  bindNumericInput(limitInput, { mode: 'cop', maxDigits: 12 });
 
   sheet.bodyEl.querySelector('#budget-form')?.addEventListener('submit', async (e) => {
     e.preventDefault();
@@ -94,7 +93,7 @@ function openGoalSheet(existing = null) {
     title: existing ? 'Editar meta de ahorro' : 'Nueva meta de ahorro',
     subtitle: 'Define tu objetivo y haz abonos cuando quieras',
     content: `
-      <form id="goal-form" class="form-stack">
+      <form id="goal-form" class="form-stack" novalidate>
         <div class="field">
           <label class="field-label" for="gf-name">Nombre de la meta</label>
           <input id="gf-name" type="text" maxlength="60" placeholder="Ej: Fondo de emergencia" value="${escapeHtml(existing?.name || '')}" />
@@ -102,11 +101,11 @@ function openGoalSheet(existing = null) {
         <div class="field-row-2">
           <div class="field">
             <label class="field-label" for="gf-target">Objetivo (COP)</label>
-            <input id="gf-target" type="text" inputmode="numeric" placeholder="2.000.000" value="${escapeHtml(existing ? formatInputDigitsCOP(String(existing.targetAmount)) : '')}" />
+            <input id="gf-target" type="text" inputmode="numeric" pattern="[0-9]*" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="2.000.000" value="${escapeHtml(existing ? formatInputDigitsCOP(String(existing.targetAmount)) : '')}" />
           </div>
           <div class="field">
             <label class="field-label" for="gf-saved">Ahorrado hoy</label>
-            <input id="gf-saved" type="text" inputmode="numeric" placeholder="0" value="${escapeHtml(existing ? formatInputDigitsCOP(String(existing.savedAmount)) : '0')}" />
+            <input id="gf-saved" type="text" inputmode="numeric" pattern="[0-9]*" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="0" value="${escapeHtml(existing ? formatInputDigitsCOP(String(existing.savedAmount)) : '0')}" />
           </div>
         </div>
         <div class="field">
@@ -120,10 +119,7 @@ function openGoalSheet(existing = null) {
   });
 
   ['#gf-target', '#gf-saved'].forEach((sel) => {
-    const el = sheet.bodyEl.querySelector(sel);
-    el?.addEventListener('input', () => {
-      el.value = formatInputDigitsCOP(el.value);
-    });
+    bindNumericInput(sheet.bodyEl.querySelector(sel), { mode: 'cop', maxDigits: 12 });
   });
 
   sheet.bodyEl.querySelector('#goal-form')?.addEventListener('submit', async (e) => {
@@ -156,10 +152,10 @@ function openContributeGoalSheet(goal, state) {
     title: `Abonar a ${goal.name}`,
     subtitle: 'Aumenta tu progreso de ahorro',
     content: `
-      <form id="contrib-form" class="form-stack">
+      <form id="contrib-form" class="form-stack" novalidate>
         <div class="field">
           <label class="field-label" for="cf-amount">Monto a abonar (COP)</label>
-          <input id="cf-amount" type="text" inputmode="numeric" placeholder="50.000" />
+          <input id="cf-amount" type="text" inputmode="numeric" pattern="[0-9]*" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="50.000" />
         </div>
         <div class="settings-row" style="padding:10px 0;border:0;">
           <div class="settings-row-info">
@@ -187,7 +183,7 @@ function openContributeGoalSheet(goal, state) {
   const toggleEl = sheet.bodyEl.querySelector('#cf-record-tx');
   const accWrap = sheet.bodyEl.querySelector('#cf-account-wrap');
 
-  amtEl?.addEventListener('input', () => { amtEl.value = formatInputDigitsCOP(amtEl.value); });
+  bindNumericInput(amtEl, { mode: 'cop', maxDigits: 12 });
   toggleEl?.addEventListener('change', () => { accWrap.hidden = !toggleEl.checked; });
 
   sheet.bodyEl.querySelector('#contrib-form')?.addEventListener('submit', async (e) => {
@@ -221,6 +217,13 @@ function openRecurringSheet(state, existing = null) {
     (a) => !a.hidden || a.id === existing?.accountId
   );
   let freq = existing?.frequency || 'mensual';
+  let nameDraft = existing?.name || '';
+  let amountDraft = existing ? formatInputDigitsCOP(String(existing.amount)) : '';
+  let dayDraft = String(existing?.dueDay || 1);
+  let monthDraft = String(existing?.dueMonth || 1);
+  let notifyDraft = String(existing?.notifyDaysBefore ?? (freq === 'anual' ? 7 : 3));
+  let catDraft = existing?.categoryId || 'servicios';
+  let accountDraft = existing?.accountId || state.settings.defaultAccountId;
 
   const sheet = openSheet({
     title: existing ? 'Editar pago fijo' : 'Nuevo pago fijo',
@@ -237,20 +240,20 @@ function openRecurringSheet(state, existing = null) {
 
     const dayField = freq === 'semanal'
       ? `<select id="rf-day">
-          ${WEEKDAY_NAMES.map((name, i) => `<option value="${i + 1}" ${(existing?.dueDay || 1) === i + 1 ? 'selected' : ''}>${name}</option>`).join('')}
+          ${WEEKDAY_NAMES.map((name, i) => `<option value="${i + 1}" ${Number(dayDraft) === i + 1 ? 'selected' : ''}>${name}</option>`).join('')}
         </select>`
-      : `<input id="rf-day" type="number" min="1" max="${freq === 'quincenal' ? 15 : 31}" value="${escapeHtml(existing?.dueDay || 1)}" />`;
+      : `<input id="rf-day" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="2" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" value="${escapeHtml(dayDraft)}" />`;
 
     sheet.bodyEl.innerHTML = `
-      <form id="recurring-form" class="form-stack">
+      <form id="recurring-form" class="form-stack" novalidate>
         <div class="field">
           <label class="field-label" for="rf-name">Concepto</label>
-          <input id="rf-name" type="text" maxlength="60" placeholder="Ej: Arriendo, Internet, Celular" value="${escapeHtml(existing?.name || '')}" />
+          <input id="rf-name" type="text" maxlength="60" placeholder="Ej: Arriendo, Internet, Celular" value="${escapeHtml(nameDraft)}" />
         </div>
         <div class="field-row-2">
           <div class="field">
             <label class="field-label" for="rf-amount">Monto (COP)</label>
-            <input id="rf-amount" type="text" inputmode="numeric" placeholder="85.000" value="${escapeHtml(existing ? formatInputDigitsCOP(String(existing.amount)) : '')}" />
+            <input id="rf-amount" type="text" inputmode="numeric" pattern="[0-9]*" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="85.000" value="${escapeHtml(amountDraft)}" />
           </div>
           <div class="field">
             <label class="field-label" for="rf-freq">Frecuencia</label>
@@ -271,33 +274,33 @@ function openRecurringSheet(state, existing = null) {
             <div class="field">
               <label class="field-label" for="rf-month">Mes</label>
               <select id="rf-month">
-                ${MONTH_NAMES.map((mn, i) => `<option value="${i + 1}" ${(existing?.dueMonth || 1) === i + 1 ? 'selected' : ''}>${mn}</option>`).join('')}
+                ${MONTH_NAMES.map((mn, i) => `<option value="${i + 1}" ${Number(monthDraft) === i + 1 ? 'selected' : ''}>${mn}</option>`).join('')}
               </select>
             </div>
           ` : `
             <div class="field">
               <label class="field-label" for="rf-notify">Avisar días antes</label>
-              <input id="rf-notify" type="number" min="0" max="30" value="${escapeHtml(existing?.notifyDaysBefore ?? 3)}" />
+              <input id="rf-notify" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="2" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" value="${escapeHtml(notifyDraft)}" />
             </div>
           `}
         </div>
         ${freq === 'anual' ? `
           <div class="field">
             <label class="field-label" for="rf-notify">Avisar días antes</label>
-            <input id="rf-notify" type="number" min="0" max="30" value="${escapeHtml(existing?.notifyDaysBefore ?? 7)}" />
+            <input id="rf-notify" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="2" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" value="${escapeHtml(notifyDraft)}" />
           </div>
         ` : ''}
         <div class="field-row-2">
           <div class="field">
             <label class="field-label" for="rf-cat">Categoría</label>
             <select id="rf-cat">
-              ${expenseCats.map((c) => `<option value="${escapeHtml(c.id)}" ${(existing?.categoryId || 'servicios') === c.id ? 'selected' : ''}>${escapeHtml(c.name)}</option>`).join('')}
+              ${expenseCats.map((c) => `<option value="${escapeHtml(c.id)}" ${catDraft === c.id ? 'selected' : ''}>${escapeHtml(c.name)}</option>`).join('')}
             </select>
           </div>
           <div class="field">
             <label class="field-label" for="rf-account">Cuenta</label>
             <select id="rf-account">
-              ${visibleAccounts.map((a) => `<option value="${escapeHtml(a.id)}" ${(existing?.accountId || state.settings.defaultAccountId) === a.id ? 'selected' : ''}>${escapeHtml(a.name)}${a.hidden ? ' (oculta)' : ''}</option>`).join('')}
+              ${visibleAccounts.map((a) => `<option value="${escapeHtml(a.id)}" ${accountDraft === a.id ? 'selected' : ''}>${escapeHtml(a.name)}${a.hidden ? ' (oculta)' : ''}</option>`).join('')}
             </select>
           </div>
         </div>
@@ -306,8 +309,37 @@ function openRecurringSheet(state, existing = null) {
       </form>
     `;
 
+    const nameEl = sheet.bodyEl.querySelector('#rf-name');
     const amtEl = sheet.bodyEl.querySelector('#rf-amount');
-    amtEl?.addEventListener('input', () => { amtEl.value = formatInputDigitsCOP(amtEl.value); });
+    const dayEl = sheet.bodyEl.querySelector('#rf-day');
+    const monthEl = sheet.bodyEl.querySelector('#rf-month');
+    const notifyEl = sheet.bodyEl.querySelector('#rf-notify');
+    const catEl = sheet.bodyEl.querySelector('#rf-cat');
+    const accountEl = sheet.bodyEl.querySelector('#rf-account');
+
+    nameEl?.addEventListener('input', () => { nameDraft = nameEl.value; });
+    bindNumericInput(amtEl, {
+      mode: 'cop',
+      maxDigits: 12,
+      onChange: (_digits, formatted) => { amountDraft = formatted; },
+    });
+    if (freq === 'semanal') {
+      dayEl?.addEventListener('change', () => { dayDraft = dayEl.value; });
+    } else {
+      bindNumericInput(dayEl, {
+        mode: 'int',
+        maxDigits: 2,
+        onChange: (digits) => { dayDraft = digits; },
+      });
+    }
+    monthEl?.addEventListener('change', () => { monthDraft = monthEl.value; });
+    bindNumericInput(notifyEl, {
+      mode: 'int',
+      maxDigits: 2,
+      onChange: (digits) => { notifyDraft = digits; },
+    });
+    catEl?.addEventListener('change', () => { catDraft = catEl.value; });
+    accountEl?.addEventListener('change', () => { accountDraft = accountEl.value; });
 
     sheet.bodyEl.querySelector('#rf-freq')?.addEventListener('change', (e) => {
       freq = e.target.value;
@@ -317,17 +349,48 @@ function openRecurringSheet(state, existing = null) {
     sheet.bodyEl.querySelector('#recurring-form')?.addEventListener('submit', async (e) => {
       e.preventDefault();
       const errEl = sheet.bodyEl.querySelector('#rf-error');
+      errEl.hidden = true;
       const amt = parseCOPInput(amtEl.value);
+      const dayRaw = String(dayEl?.value ?? '').trim();
+      const notifyRaw = String(notifyEl?.value ?? '').trim();
+      const maxDay = freq === 'semanal' ? 7 : (freq === 'quincenal' ? 15 : 31);
+      if (!/^\d+$/.test(dayRaw)) {
+        errEl.textContent = `Ingresa un día válido entre 1 y ${maxDay}.`;
+        errEl.hidden = false;
+        dayEl?.focus();
+        return;
+      }
+      const dueDay = Number(dayRaw);
+      if (!Number.isInteger(dueDay) || dueDay < 1 || dueDay > maxDay) {
+        errEl.textContent = `El día debe estar entre 1 y ${maxDay}.`;
+        errEl.hidden = false;
+        dayEl?.focus();
+        return;
+      }
+      if (!/^\d+$/.test(notifyRaw)) {
+        errEl.textContent = 'Ingresa los días de aviso (entre 0 y 30).';
+        errEl.hidden = false;
+        notifyEl?.focus();
+        return;
+      }
+      const notifyDaysBefore = Number(notifyRaw);
+      if (!Number.isInteger(notifyDaysBefore) || notifyDaysBefore < 0 || notifyDaysBefore > 30) {
+        errEl.textContent = 'Los días de aviso deben estar entre 0 y 30.';
+        errEl.hidden = false;
+        notifyEl?.focus();
+        return;
+      }
+
       const res = await saveRecurring(
         {
-          name: sheet.bodyEl.querySelector('#rf-name').value,
+          name: nameEl.value,
           amount: amt,
           frequency: freq,
-          dueDay: Number(sheet.bodyEl.querySelector('#rf-day').value),
-          dueMonth: freq === 'anual' ? Number(sheet.bodyEl.querySelector('#rf-month').value) : null,
-          notifyDaysBefore: Number(sheet.bodyEl.querySelector('#rf-notify').value),
-          categoryId: sheet.bodyEl.querySelector('#rf-cat').value,
-          accountId: sheet.bodyEl.querySelector('#rf-account').value,
+          dueDay,
+          dueMonth: freq === 'anual' ? Number(monthEl.value) : null,
+          notifyDaysBefore,
+          categoryId: catEl.value,
+          accountId: accountEl.value,
           active: existing?.active !== false,
         },
         existing?.id || null
