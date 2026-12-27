@@ -99,11 +99,26 @@ export function formatCompactCOP(amount, { masked = false } = {}) {
 }
 
 /**
- * Format raw input string cleanly with Colombian dot grouping as the user types.
+ * Strip all non-digit characters, optionally remove leading zeros before digits, and clamp length.
  */
-export function formatInputDigitsCOP(raw) {
-  const digits = String(raw || '').replace(/\D+/g, '');
+export function sanitizeDigitsOnly(raw, { maxDigits = 12, stripLeadingZeros = true } = {}) {
+  let digits = String(raw ?? '').replace(/\D+/g, '');
   if (!digits) return '';
-  const cleaned = digits.replace(/^0+(?=\d)/, '');
-  return groupThousandsDot(Number(cleaned));
+  if (stripLeadingZeros) {
+    digits = digits.replace(/^0+(?=\d)/, '');
+  }
+  if (Number.isInteger(maxDigits) && maxDigits > 0 && digits.length > maxDigits) {
+    digits = digits.slice(0, maxDigits);
+  }
+  return digits;
+}
+
+/**
+ * Format raw input string cleanly with Colombian dot grouping as the user types.
+ * Uses pure string grouping so long inputs never turn into scientific notation.
+ */
+export function formatInputDigitsCOP(raw, { maxDigits = 12 } = {}) {
+  const cleaned = sanitizeDigitsOnly(raw, { maxDigits, stripLeadingZeros: true });
+  if (!cleaned) return '';
+  return cleaned.replace(/\B(?=(\d{3})+(?!\d))/g, '.');
 }

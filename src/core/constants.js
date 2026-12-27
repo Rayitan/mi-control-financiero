@@ -1,6 +1,6 @@
 export const DB_NAME = 'mis_finanzas_db';
 export const SCHEMA_VERSION = 2;
-export const APP_VERSION = '1.2.0';
+export const APP_VERSION = '1.2.1';
 export const APP_NAME = 'Mis Finanzas';
 export const TRANSFER_CATEGORY_ID = 'transferencia';
 export const MAX_AMOUNT_COP = 999_999_999_999;

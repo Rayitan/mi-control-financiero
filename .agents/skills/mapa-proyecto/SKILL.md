@@ -10,6 +10,7 @@ description: Usar antes de modificar el código para saber qué archivo tocar si
 | Cálculos y saldos | src/core/calculations.js |
 | Validación | src/core/validation.js |
 | Moneda, fechas, CSV | src/core/currency.js, colombia-time.js, csv.js |
+| Campos numéricos | src/ui/numeric-input.js |
 | Base de datos | src/db/indexeddb.js, src/db/repository.js |
 | Estado y arranque | src/services/state.js, src/app.js |
 | Pantallas | src/ui/view-*.js |

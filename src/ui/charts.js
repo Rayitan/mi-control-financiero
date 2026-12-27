@@ -242,7 +242,6 @@ export function renderPaymentMethodBreakdown(
           <span class="pm-row-left">
             <span class="legend-swatch" style="background:${escapeHtml(item.color)}"></span>
             <span class="pm-row-name">${escapeHtml(item.name)}</span>
-            ${kindBadge}
           </span>
           <span class="pm-row-right">
             <span class="fw-700 amount">${escapeHtml(formatCOP(item.total, { masked }))}</span>
@@ -252,7 +251,7 @@ export function renderPaymentMethodBreakdown(
         <div class="pm-bar-track">
           <div class="pm-bar-fill" style="width:${widthPct}%;background:${escapeHtml(item.color)}"></div>
         </div>
-        <div class="pm-row-sub">${escapeHtml(countLabel)}</div>
+        <div class="pm-row-sub">${kindBadge}<span>${escapeHtml(countLabel)}</span></div>
       </button>
     `;
   }).join('');

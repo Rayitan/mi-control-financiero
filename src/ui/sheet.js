@@ -1,10 +1,11 @@
 import { escapeHtml, icon } from './icons.js';
 
-let activeSheetClose = null;
+const sheetStack = [];
 
 export function closeSheet() {
-  if (typeof activeSheetClose === 'function') {
-    activeSheetClose();
+  const top = sheetStack[sheetStack.length - 1];
+  if (top && typeof top.close === 'function') {
+    top.close();
   }
 }
 
@@ -12,8 +13,20 @@ export function closeSheet() {
  * Open a mobile bottom sheet with smooth slide-up animation.
  * Returns { close, bodyEl, backdrop }.
  */
-export function openSheet({ title = '', subtitle = '', content = '', onClose = null, id = '' } = {}) {
-  if (activeSheetClose) activeSheetClose({ silent: true });
+export function openSheet({
+  title = '',
+  subtitle = '',
+  content = '',
+  onClose = null,
+  id = '',
+  stack = false,
+} = {}) {
+  if (!stack) {
+    while (sheetStack.length > 0) {
+      const prev = sheetStack[sheetStack.length - 1];
+      prev.close({ silent: true });
+    }
+  }
 
   const backdrop = document.createElement('div');
   backdrop.className = 'sheet-backdrop';
@@ -21,6 +34,7 @@ export function openSheet({ title = '', subtitle = '', content = '', onClose = n
   backdrop.setAttribute('role', 'dialog');
   backdrop.setAttribute('aria-modal', 'true');
   backdrop.setAttribute('aria-label', title || 'Panel');
+  backdrop.style.zIndex = String(60 + sheetStack.length * 5);
 
   backdrop.innerHTML = `
     <div class="sheet">
@@ -46,13 +60,17 @@ export function openSheet({ title = '', subtitle = '', content = '', onClose = n
   }
 
   let closed = false;
+  const entry = { close: null };
   const doClose = ({ silent = false } = {}) => {
     if (closed) return;
     closed = true;
     document.removeEventListener('keydown', onKeyDown);
-    if (activeSheetClose === doClose) activeSheetClose = null;
+    const idx = sheetStack.indexOf(entry);
+    if (idx !== -1) sheetStack.splice(idx, 1);
     backdrop.classList.remove('is-open');
-    document.body.style.overflow = '';
+    if (sheetStack.length === 0) {
+      document.body.style.overflow = '';
+    }
     if (silent) {
       if (backdrop.parentNode) backdrop.parentNode.removeChild(backdrop);
     } else {
@@ -62,9 +80,12 @@ export function openSheet({ title = '', subtitle = '', content = '', onClose = n
       if (typeof onClose === 'function') onClose();
     }
   };
+  entry.close = doClose;
 
   const onKeyDown = (e) => {
-    if (e.key === 'Escape') doClose();
+    if (e.key === 'Escape' && sheetStack[sheetStack.length - 1] === entry) {
+      doClose();
+    }
   };
 
   backdrop.querySelector('.sheet-close-btn')?.addEventListener('click', () => doClose());
@@ -75,7 +96,7 @@ export function openSheet({ title = '', subtitle = '', content = '', onClose = n
 
   document.body.appendChild(backdrop);
   document.body.style.overflow = 'hidden';
-  activeSheetClose = doClose;
+  sheetStack.push(entry);
 
   requestAnimationFrame(() => {
     backdrop.classList.add('is-open');

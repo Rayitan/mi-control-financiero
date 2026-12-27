@@ -125,7 +125,7 @@ describe('60 Colombian test phrases suite (slang, credit cards, transfers, ambig
     { q: 'compré una arepa con queso por 4500 en efectivo', type: 'expense', amount: 4500, categoryId: 'alimentacion', accountId: 'efectivo' },
     { q: 'compré dos empanadas en tres mil quinientos con Nequi', type: 'expense', amount: 3500, categoryId: 'alimentacion', accountId: 'nequi' },
     { q: 'pagué media luca de tinto en efectivo', type: 'expense', amount: 500, categoryId: 'alimentacion', accountId: 'efectivo' },
-    { q: 'quinientos pesos de pan en efectivo', type: 'expense', amount: 500, categoryId: 'alimentacion', accountId: 'efectivo' },
+    { q: 'quinientos pesos de pan en efectivo', type: 'expense', amount: 500000, categoryId: 'alimentacion', accountId: 'efectivo' },
     { q: 'gasté ciento veinte mil en el D1 con Nequi', type: 'expense', amount: 120000, categoryId: 'mercado', accountId: 'nequi' },
     { q: 'pagué doscientos treinta y cinco mil de arriendo con Bancolombia', type: 'expense', amount: 235000, categoryId: 'vivienda', accountId: 'banco' },
     { q: 'pagué un palo y medio de arriendo con Bancolombia', type: 'expense', amount: 1500000, categoryId: 'vivienda', accountId: 'banco' },
@@ -293,5 +293,95 @@ describe('multi-expense phrases, compound money formats, dates, learning, and hi
     const learned = parseUtterance('gasté 14 mil en don pepe con Nequi', { now: FIXED_NOW, learnedRules: rules, accounts: DEFAULT_ACCOUNTS });
     assert.equal(learned.items[0].categoryId, 'alimentacion');
     assert.equal(learned.items[0].learnedMatch, true);
+  });
+});
+
+describe('sub-1000 pesos shorthand, luquitas/barras slang, quantities, and dates', () => {
+  it('interprets peso amounts under 1000 as thousands', () => {
+    assert.equal(parseMoneyAmount('3 pesos').amount, 3000);
+    assert.equal(parseMoneyAmount('tres pesos').amount, 3000);
+    assert.equal(parseMoneyAmount('$250').amount, 250000);
+    assert.equal(parseMoneyAmount('$3').amount, 3000);
+    assert.equal(parseMoneyAmount('gasté 999 pesos en efectivo').amount, 999000);
+    assert.equal(parseMoneyAmount('gasté 1000 pesos en efectivo').amount, 1000);
+    assert.equal(parseMoneyAmount('pagué media luca').amount, 500);
+
+    const bus = parseUtterance('gasté 3 en bus', { now: FIXED_NOW, accounts: DEFAULT_ACCOUNTS });
+    assert.equal(bus.items[0].amount, 3000);
+    assert.equal(bus.items[0].categoryId, 'transporte');
+    assert.equal(bus.items[0].accountId, null);
+
+    const almuerzo = parseUtterance('pagué 15 de almuerzo con Nequi', { now: FIXED_NOW, accounts: DEFAULT_ACCOUNTS });
+    assert.equal(almuerzo.items[0].amount, 15000);
+    assert.equal(almuerzo.items[0].accountId, 'nequi');
+
+    const ingreso = parseUtterance('me transfirieron 250 a Bancolombia', { now: FIXED_NOW, accounts: DEFAULT_ACCOUNTS });
+    assert.equal(ingreso.items[0].type, 'income');
+    assert.equal(ingreso.items[0].amount, 250000);
+    assert.equal(ingreso.items[0].accountId, 'banco');
+  });
+
+  it('parses luquitas and barras slang accurately', () => {
+    assert.equal(parseMoneyAmount('250 luquitas').amount, 250000);
+    assert.equal(parseMoneyAmount('250 barras').amount, 250000);
+    assert.equal(parseMoneyAmount('una luquita y media').amount, 1500);
+    assert.equal(parseMoneyAmount('media luquita').amount, 500);
+    assert.equal(parseMoneyAmount('doscientas cincuenta barras').amount, 250000);
+
+    const r1 = parseUtterance('15 luquitas en almuerzo con Nequi', { now: FIXED_NOW, accounts: DEFAULT_ACCOUNTS });
+    assert.equal(r1.items[0].amount, 15000);
+    assert.equal(r1.items[0].categoryId, 'alimentacion');
+    assert.equal(r1.items[0].accountId, 'nequi');
+
+    const r2 = parseUtterance('50 barras de mercado con la Nu', { now: FIXED_NOW, accounts: DEFAULT_ACCOUNTS });
+    assert.equal(r2.items[0].amount, 50000);
+    assert.equal(r2.items[0].categoryId, 'mercado');
+    assert.equal(r2.items[0].accountId, 'tc_nu');
+
+    const r3 = parseUtterance('pagué la tarjeta Nu con 250 barras desde Nequi', { now: FIXED_NOW, accounts: DEFAULT_ACCOUNTS });
+    assert.equal(r3.items[0].type, 'transfer');
+    assert.equal(r3.items[0].amount, 250000);
+    assert.equal(r3.items[0].accountId, 'nequi');
+    assert.equal(r3.items[0].toAccountId, 'tc_nu');
+  });
+
+  it('never turns quantities or installment counts into amounts', () => {
+    const nulls = [
+      'compré 3 empanadas con Nequi',
+      'compré 2 panes en efectivo',
+      'compré dos cafés con Nequi',
+      'compré 500 gramos de queso con Nequi',
+      'compré ropa a 3 cuotas con la Nu',
+      'compré 2 barras de chocolate con Nequi',
+    ];
+    for (const phrase of nulls) {
+      const res = parseUtterance(phrase, { now: FIXED_NOW, accounts: DEFAULT_ACCOUNTS });
+      assert.equal(res.items.length, 1, `Expected 1 item for "${phrase}"`);
+      assert.equal(res.items[0].amount, null, `Expected null amount for "${phrase}", got ${res.items[0].amount}`);
+    }
+
+    const rQtyPrice = parseUtterance('compré 2 empanadas por 5 con efectivo', { now: FIXED_NOW, accounts: DEFAULT_ACCOUNTS });
+    assert.equal(rQtyPrice.items.length, 1);
+    assert.equal(rQtyPrice.items[0].amount, 5000);
+
+    const rMultiQty = parseUtterance('compré 2 empanadas y 1 jugo por 8 mil con Nequi', { now: FIXED_NOW, accounts: DEFAULT_ACCOUNTS });
+    assert.equal(rMultiQty.items.length, 1);
+    assert.equal(rMultiQty.items[0].amount, 8000);
+  });
+
+  it('never turns dates into amounts', () => {
+    const dateCases = [
+      { q: 'hace 3 días compré café con Nequi', amount: null, date: '2026-12-23' },
+      { q: 'el 5 de marzo compré café con Nequi', amount: null, date: '2026-03-05' },
+      { q: 'el 15/03 compré café con Nequi', amount: null, date: '2026-03-15' },
+      { q: 'hace 2 semanas compré café con Nequi', amount: null, date: '2026-12-12' },
+      { q: 'el 3 de marzo gasté 3 en bus con Nequi', amount: 3000, date: '2026-03-03' },
+    ];
+    for (const tc of dateCases) {
+      const res = parseUtterance(tc.q, { now: FIXED_NOW, accounts: DEFAULT_ACCOUNTS });
+      assert.equal(res.items.length, 1, `Expected 1 item for "${tc.q}"`);
+      assert.equal(res.items[0].amount, tc.amount, `amount mismatch for "${tc.q}"`);
+      assert.equal(res.items[0].date, tc.date, `date mismatch for "${tc.q}"`);
+    }
   });
 });

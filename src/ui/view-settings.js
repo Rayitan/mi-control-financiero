@@ -7,7 +7,7 @@ import {
 } from '../core/constants.js';
 import { formatDateTimeColombia, getTodayColombia } from '../core/colombia-time.js';
 import { exportTransactionsToCSV, parseTransactionsFromCSV } from '../core/csv.js';
-import { formatCOP, formatInputDigitsCOP, parseSignedCOPInput } from '../core/currency.js';
+import { formatCOP, formatInputDigitsCOP, parseCOPInput } from '../core/currency.js';
 import { validateBackupPayload } from '../core/validation.js';
 import {
   checkAndRequestStoragePersistence,
@@ -32,6 +32,7 @@ import {
 } from '../services/state.js';
 import { downloadTextFile, readFileAsText } from './file-utils.js';
 import { escapeHtml, icon } from './icons.js';
+import { bindNumericInput } from './numeric-input.js';
 import { confirmDialog, openSheet } from './sheet.js';
 import { showToast } from './toast.js';
 
@@ -44,9 +45,8 @@ function openAccountSheet(existing = null) {
   let selectedIcon = existing?.icon || (selectedKind === 'credit' ? 'credit-card' : 'wallet');
   let nameDraft = existing?.name || '';
   const initialLedger = Math.round(Number(existing?.initialBalance) || 0);
-  let balDraft = selectedKind === 'credit'
-    ? (initialLedger < 0 ? formatInputDigitsCOP(String(Math.abs(initialLedger))) : '0')
-    : (initialLedger < 0 ? '-' + formatInputDigitsCOP(String(Math.abs(initialLedger))) : formatInputDigitsCOP(String(initialLedger)));
+  let balSign = initialLedger < 0 ? -1 : 1;
+  let balDigits = String(Math.abs(initialLedger));
 
   const sheet = openSheet({
     id: 'account-sheet',
@@ -57,8 +57,18 @@ function openAccountSheet(existing = null) {
 
   const renderForm = () => {
     const isCredit = selectedKind === 'credit';
+    const balanceFieldHtml = isCredit
+      ? `<input id="af-balance" type="text" inputmode="numeric" pattern="[0-9]*" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="0" value="${escapeHtml(formatInputDigitsCOP(balDigits))}" />`
+      : `
+        <div class="signed-input-wrap ${balSign < 0 ? 'is-negative' : ''}" id="af-balance-wrap">
+          <button type="button" id="af-balance-sign" class="sign-toggle-btn ${balSign < 0 ? 'is-negative' : ''}" aria-pressed="${balSign < 0 ? 'true' : 'false'}" aria-label="Cambiar signo del saldo inicial">+/-</button>
+          <span class="signed-input-prefix" id="af-balance-prefix">${balSign < 0 ? '-$' : '$'}</span>
+          <input id="af-balance" class="signed-input-field" type="text" inputmode="numeric" pattern="[0-9]*" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="0" value="${escapeHtml(formatInputDigitsCOP(balDigits))}" />
+        </div>
+      `;
+
     sheet.bodyEl.innerHTML = `
-      <form id="account-form" class="form-stack">
+      <form id="account-form" class="form-stack" novalidate>
         <div class="field">
           <span class="field-label">Tipo de cuenta</span>
           <div class="segmented cols-2">
@@ -71,8 +81,8 @@ function openAccountSheet(existing = null) {
           <input id="af-name" type="text" maxlength="40" placeholder="${isCredit ? 'Ej: Tarjeta Visa, Tarjeta Rappi' : 'Ej: Daviplata, Lulo Bank, Ahorros'}" value="${escapeHtml(nameDraft)}" />
         </div>
         <div class="field">
-          <label class="field-label" for="af-balance">${isCredit ? 'Deuda inicial (COP, sin signo)' : 'Saldo inicial (COP, admite negativo)'}</label>
-          <input id="af-balance" type="text" inputmode="${isCredit ? 'numeric' : 'text'}" placeholder="0" value="${escapeHtml(balDraft)}" />
+          <label class="field-label" for="af-balance">${isCredit ? 'Deuda inicial (COP)' : 'Saldo inicial (COP)'}</label>
+          ${balanceFieldHtml}
         </div>
         <div class="field">
           <span class="field-label">Color</span>
@@ -107,7 +117,24 @@ function openAccountSheet(existing = null) {
     `;
 
     sheet.bodyEl.querySelector('#af-name')?.addEventListener('input', (e) => { nameDraft = e.target.value; });
-    sheet.bodyEl.querySelector('#af-balance')?.addEventListener('input', (e) => { balDraft = e.target.value; });
+    const balInput = sheet.bodyEl.querySelector('#af-balance');
+    bindNumericInput(balInput, {
+      mode: 'cop',
+      maxDigits: 12,
+      onChange: (digits) => { balDigits = digits; },
+    });
+
+    const signBtn = sheet.bodyEl.querySelector('#af-balance-sign');
+    const balWrap = sheet.bodyEl.querySelector('#af-balance-wrap');
+    const balPrefix = sheet.bodyEl.querySelector('#af-balance-prefix');
+    signBtn?.addEventListener('click', () => {
+      balSign = balSign < 0 ? 1 : -1;
+      const isNeg = balSign < 0;
+      balWrap?.classList.toggle('is-negative', isNeg);
+      signBtn.classList.toggle('is-negative', isNeg);
+      signBtn.setAttribute('aria-pressed', isNeg ? 'true' : 'false');
+      if (balPrefix) balPrefix.textContent = isNeg ? '-$' : '$';
+    });
 
     sheet.bodyEl.querySelectorAll('[data-acc-kind]').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -155,18 +182,18 @@ function openAccountSheet(existing = null) {
       const errEl = sheet.bodyEl.querySelector('#af-error');
       const nameVal = sheet.bodyEl.querySelector('#af-name').value.trim();
       const balRaw = sheet.bodyEl.querySelector('#af-balance').value.trim();
-      const parsedBal = balRaw === '' ? 0 : parseSignedCOPInput(balRaw);
-      if (Number.isNaN(parsedBal)) {
+      const parsedMag = balRaw === '' ? 0 : parseCOPInput(balRaw);
+      if (Number.isNaN(parsedMag)) {
         errEl.textContent = selectedKind === 'credit'
           ? 'Ingresa una deuda inicial entera válida (ej: 250.000).'
-          : 'Ingresa un saldo inicial entero válido (ej: 250.000 o -50.000).';
+          : 'Ingresa un saldo inicial entero válido (ej: 250.000).';
         errEl.hidden = false;
         return;
       }
 
       const ledgerInitial = selectedKind === 'credit'
-        ? -Math.abs(parsedBal)
-        : parsedBal;
+        ? -Math.abs(parsedMag)
+        : (balSign < 0 && parsedMag > 0 ? -parsedMag : parsedMag);
 
       const res = isEditing
         ? await updateAccount(existing.id, { name: nameVal, kind: selectedKind, color: selectedColor, icon: selectedIcon, initialBalance: ledgerInitial })
@@ -185,7 +212,7 @@ function openAccountSheet(existing = null) {
   renderForm();
 }
 
-function openCategorySheet(type, existing = null) {
+export function openCategorySheet(type, existing = null, { stack = false, onSaved = null } = {}) {
   const isEditing = Boolean(existing);
   const catType = existing?.type || type || 'expense';
   let selectedColor = existing?.color || CATEGORY_COLORS[0];
@@ -196,6 +223,7 @@ function openCategorySheet(type, existing = null) {
     title: isEditing ? `Editar categoría: ${existing.name}` : 'Nueva categoría',
     subtitle: catType === 'income' ? 'Categoría de ingreso' : 'Categoría de gasto',
     content: '',
+    stack,
   });
 
   sheet.bodyEl.innerHTML = `
@@ -277,6 +305,7 @@ function openCategorySheet(type, existing = null) {
     if (res.status === 'saved') {
       sheet.close({ silent: true });
       showToast(isEditing ? 'Categoría actualizada' : 'Categoría creada', { type: 'success' });
+      onSaved?.(res.category);
     } else {
       errEl.textContent = res.errors?.[0] || 'Revisa los datos de la categoría.';
       errEl.hidden = false;

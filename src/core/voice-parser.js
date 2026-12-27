@@ -322,7 +322,7 @@ function protectCompoundY(text) {
   const tensRe = new RegExp(`\\b(${tensKeys})\\s+y\\s+(${unitsKeys})\\b`, 'gi');
   out = out.replace(tensRe, '$1\u0001$2');
 
-  out = out.replace(/\b(mill[oó]n|millones|palo|palos|luca|lucas|mil)\s+y\s+(medio|media|pico)\b/gi, '$1\u0001$2');
+  out = out.replace(/\b(mill[oó]n|millones|palo|palos|luca|lucas|luquita|luquitas|barra|barras|mil)\s+y\s+(medio|media|pico)\b/gi, '$1\u0001$2');
   return out;
 }
 
@@ -331,13 +331,8 @@ function restoreCompoundY(text) {
 }
 
 function hasExplicitAmount(segment) {
-  const s = stripAccents(segment).toLowerCase();
-  if (/\d/.test(s)) return true;
-  if (/\b(?:mil|miles|luca|lucas|lks?|palo|palos|millon|millones|media\s+luca|medio\s+palo|medio\s+millon)\b/.test(s)) {
-    return true;
-  }
-  if (new RegExp(`\\b(?:${NUMBER_WORD_RE})\\b`).test(s)) return true;
-  return false;
+  const withoutDate = extractDateFromText(segment).cleanedText;
+  return parseMoneyAmount(withoutDate).amount !== null;
 }
 
 function hasAmountOrVerbHint(segment) {
@@ -448,13 +443,20 @@ export function extractDateFromText(text, now = new Date()) {
     }
   );
 
-  consume(/\bhace\s+(?:una|1)\s+semana\b/i, () => addDays(today, -7));
-
-  consume(/\bhace\s+(\d+|un|uno|una|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez|quince)\s+d[ií]as?\b/i, (m) => {
+  consume(/\bhace\s+(\d+|un|uno|una|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez)\s+semanas?\b/i, (m) => {
     const raw = stripAccents(m[1]).toLowerCase();
     const num = /^\d+$/.test(raw) ? Number(raw) : (UNITS[raw] ?? 0);
-    return num > 0 ? addDays(today, -num) : null;
+    return num > 0 && num <= 52 ? addDays(today, -num * 7) : null;
   });
+
+  consume(
+    new RegExp(`\\bhace\\s+(\\d+|${SPANISH_NUM_PHRASE})\\s+d[ií]as?\\b`, 'i'),
+    (m) => {
+      const raw = stripAccents(m[1]).toLowerCase();
+      const num = /^\d+$/.test(raw) ? Number(raw) : (parseSpanishUnder1000(raw) ?? 0);
+      return num > 0 && num <= 365 ? addDays(today, -num) : null;
+    }
+  );
 
   consume(/\b(?:antier|anteayer)\b/i, () => addDays(today, -2));
   consume(/\b(?:ayer|anoche)\b/i, () => addDays(today, -1));
@@ -485,6 +487,31 @@ function parseNumericToken(token) {
   return NaN;
 }
 
+function normalizePesoAmount(val) {
+  if (!Number.isFinite(val) || val <= 0) return NaN;
+  return val < 1000 ? val * 1_000 : val;
+}
+
+const BARRAS_FOOD_GUARD = '(?!\\s+de\\s+(?:pan|chocolate|cereal|jab[oó]n|mantequilla|prote[ií]na|granola|hielo|queso|energ[eé]tica)\\b)';
+const BARE_UNIT_FOLLOW_RE = /^\s*(?:gramos?|gr|kg|kilos?|ml|litros?|cm|mm|metros?|km|cuotas?|d[ií]as?|semanas?|mes(?:es)?|a[nñ]os?|horas?|minutos?|segundos?|%)(?=$|[^a-záéíóúñ])/i;
+const BARE_YEAR_PREFIX_RE = /(?:^|\s)a[nñ]o\s+$/i;
+const MONTH_NAMES_RE_STR = Object.keys(SPANISH_MONTH_INDEX).join('|');
+const BARE_PREFIX_REJECT_RE = /(?:^|\s)(?:a\s+las|las|el\s+dia|dia|hace|cada|cuotas?|calle|carrera|cra|cll|av|avenida|transversal|diagonal|ruta|piso|apto|apartamento|torre|bloque|mesa|sala|numero|nro|no|talla|nivel|grado|zona|sector|local|puesto|mes|ano|para\s+el|del\s+dia)$/;
+const STRONG_MONEY_CUE_RE = /(?:^|\s)(?:por|en|gaste|gasto|pague|pago|transferi|transfiero|pase|movi|consigne|deposite|saque|retire|meti|abone|cobre|recibi|gane|vendi|envie|entraron|entro|transfirieron|consignaron|pagaron|cobraron|cuesta|costo|vale|valio|son|fueron)$/;
+const CONNECTOR_SUFFIX_RE = /^(?:en|por|para|con|desde|a|al|hacia|de|del|y|o|e|todo|todos)\b/;
+const DATE_MONTH_SUFFIX_RE = new RegExp(`^de\\s+(?:${MONTH_NAMES_RE_STR})\\b`);
+const TIME_PERIOD_SUFFIX_RE = /^de\s+la\s+(?:manana|tarde|noche)\b/;
+
+function passesBareAmountSuffix(rawAfter) {
+  if (rawAfter.trim() === '' || /^\s*[.,;!?]/.test(rawAfter)) return true;
+  const normAfter = stripAccents(rawAfter).toLowerCase().trim();
+  if (!CONNECTOR_SUFFIX_RE.test(normAfter)) return false;
+  if (DATE_MONTH_SUFFIX_RE.test(normAfter)) return false;
+  if (TIME_PERIOD_SUFFIX_RE.test(normAfter)) return false;
+  if (/^a\s+\d/.test(normAfter)) return false;
+  return true;
+}
+
 /**
  * Extract the monetary amount in COP from a Spanish/Colombian text segment.
  * Returns { amount: number | null, matchedText: string, cleanedText: string }.
@@ -492,24 +519,28 @@ function parseNumericToken(token) {
 export function parseMoneyAmount(text) {
   const original = String(text || '');
 
+  const makeResult = (startIdx, endIdx, rawAmount) => {
+    if (!Number.isFinite(rawAmount) || rawAmount <= 0) return null;
+    const amount = Math.round(rawAmount);
+    const cleaned = (original.slice(0, startIdx) + ' ' + original.slice(endIdx))
+      .replace(/\s+/g, ' ')
+      .trim();
+    return { amount, matchedText: original.slice(startIdx, endIdx), cleanedText: cleaned };
+  };
+
   const tryMatch = (re, calcFn) => {
     const match = re.exec(original);
     if (!match) return null;
     const rawAmount = calcFn(match);
-    if (!Number.isFinite(rawAmount) || rawAmount <= 0) return null;
-    const amount = Math.round(rawAmount);
-    const cleaned = (original.slice(0, match.index) + ' ' + original.slice(match.index + match[0].length))
-      .replace(/\s+/g, ' ')
-      .trim();
-    return { amount, matchedText: match[0], cleanedText: cleaned };
+    return makeResult(match.index, match.index + match[0].length, rawAmount);
   };
 
   const numWordOrDigits = `(?:${SPANISH_NUM_PHRASE}|\\d+(?:[.,]\\d+)?)`;
   const subThousandPart = `(?:\\d{1,3}|(?:${NUMBER_WORD_RE})(?:\\s+(?:y\\s+)?(?:${NUMBER_WORD_RE})){0,2})`;
 
-  // 1. "millón y medio" / "mil y medio" / "una luca y media" / "dos mil y medio" / "N palo(s) y medio"
+  // 1. "millón y medio" / "mil y medio" / "una luca y media" / "una luquita y media" / "dos barras y media"
   let res = tryMatch(
-    new RegExp(`\\b(?:(${numWordOrDigits})\\s+)?(mill[oó]n(?:es)?|palo(?:s)?|mil|luca(?:s)?)\\s+y\\s+medi[oa]\\b`, 'i'),
+    new RegExp(`\\b(?:(${numWordOrDigits})\\s+)?(mill[oó]n(?:es)?|palo(?:s)?|mil|lu(?:ca|quita)(?:s)?|barra(?:s)?)\\s+y\\s+medi[oa]\\b${BARRAS_FOOD_GUARD}`, 'i'),
     (m) => {
       const base = m[1]
         ? (/^\d/.test(m[1]) ? parseNumericToken(m[1]) : parseSpanishUnder1000(m[1]))
@@ -522,16 +553,16 @@ export function parseMoneyAmount(text) {
   );
   if (res) return res;
 
-  // 2. "media luca" -> 500, "medio palo" / "medio millón" -> 500000
-  res = tryMatch(/\bmedi[oa]\s+(luca|palo|mill[oó]n)\b/i, (m) => {
+  // 2. "media luca" / "media luquita" -> 500, "medio palo" / "medio millón" -> 500000
+  res = tryMatch(/\bmedi[oa]\s+(luca|luquita|palo|mill[oó]n)\b/i, (m) => {
     const unit = stripAccents(m[1]).toLowerCase();
-    return unit === 'luca' ? 500 : 500_000;
+    return unit === 'luca' || unit === 'luquita' ? 500 : 500_000;
   });
   if (res) return res;
 
-  // 3. Compound millions + thousands: "dos millones quinientos mil", "millón quinientos", "millón 500", "dos millones ciento veinte mil"
+  // 3. Compound millions + thousands: "dos millones quinientos mil", "millón quinientos", "millón 500"
   res = tryMatch(
-    new RegExp(`\\b(?:(${numWordOrDigits})\\s+)?(?:mill[oó]n(?:es)?|palo(?:s)?)\\s+(?:(?:con|y)\\s+)?(${numWordOrDigits})(?:\\s+(?:mil|lucas?|lks?))?\\b`, 'i'),
+    new RegExp(`\\b(?:(${numWordOrDigits})\\s+)?(?:mill[oó]n(?:es)?|palo(?:s)?)\\s+(?:(?:con|y)\\s+)?(${numWordOrDigits})(?:\\s+(?:mil|lu(?:ca|quita)s?|lks?|barras?${BARRAS_FOOD_GUARD}))?\\b`, 'i'),
     (m) => {
       const millions = m[1]
         ? (/^\d/.test(m[1]) ? parseNumericToken(m[1]) : parseSpanishUnder1000(m[1]))
@@ -546,9 +577,9 @@ export function parseMoneyAmount(text) {
   );
   if (res) return res;
 
-  // 4. Compound thousands + hundreds: "mil quinientos", "mil doscientos", "mil 500", "mil ciento cincuenta", "tres mil quinientos", "3 mil 500"
+  // 4. Compound thousands + hundreds: "mil quinientos", "tres mil quinientos", "3 mil 500", "2 lucas 500"
   res = tryMatch(
-    new RegExp(`\\b(?:(${numWordOrDigits})\\s+)?(?:mil|lucas?|lks?)\\s+(?:(?:con|y)\\s+)?(${subThousandPart})\\b`, 'i'),
+    new RegExp(`\\b(?:(${numWordOrDigits})\\s+)?(?:mil|lu(?:ca|quita)s?|lks?|barras?${BARRAS_FOOD_GUARD})\\s+(?:(?:con|y)\\s+)?(${subThousandPart})\\b`, 'i'),
     (m) => {
       const thousands = m[1]
         ? (/^\d/.test(m[1]) ? parseNumericToken(m[1]) : parseSpanishUnder1000(m[1]))
@@ -564,57 +595,121 @@ export function parseMoneyAmount(text) {
   );
   if (res) return res;
 
-  // 5. Numeric with multiplier: "1.5 millones", "2 millones", "2 palos", "12,5 mil", "15 mil", "8 lucas", "20k", "1.5M"
+  // 5. Numeric with multiplier: "1.5 millones", "250 luquitas", "250 barras", "15 mil", "8 lucas", "20k", "1.5M"
   res = tryMatch(
-    /(?:\$\s*)?(\d{1,3}(?:[.,]\d{3})+|\d+(?:[.,]\d{1,2})?)\s*(mill[oó]n(?:es)?|palos?|m(?![a-záéíóúñ])|mil(?:es)?|lucas?|lks?|k(?![a-záéíóúñ]))\b/i,
+    new RegExp(`(?:\\$\\s*)?(\\d{1,3}(?:[.,]\\d{3})+|\\d+(?:[.,]\\d{1,2})?)\\s*(mill[oó]n(?:es)?|palos?|m(?![a-záéíóúñ])|mil(?:es)?|lu(?:ca|quita)s?|lks?|k(?![a-záéíóúñ])|barras?)\\b${BARRAS_FOOD_GUARD}`, 'i'),
     (m) => {
       const val = parseNumericToken(m[1]);
       const unit = stripAccents(m[2]).toLowerCase();
       if (!Number.isFinite(val)) return NaN;
       if (unit.startsWith('millon') || unit.startsWith('palo') || unit === 'm') return val * 1_000_000;
+      if (unit.startsWith('barra')) return normalizePesoAmount(val);
       return val * 1_000;
     }
   );
   if (res) return res;
 
-  // 6. Number words with multiplier: "dos millones", "ciento veinte mil", "doscientos treinta y cinco mil", "quince mil", "ocho lucas"
+  // 6. Number words with multiplier: "dos millones", "ciento veinte mil", "doscientas cincuenta barras", "ocho lucas"
   res = tryMatch(
-    new RegExp(`\\b(${SPANISH_NUM_PHRASE})\\s+(mill[oó]n(?:es)?|palos?|mil(?:es)?|lucas?|lks?)\\b`, 'i'),
+    new RegExp(`\\b(${SPANISH_NUM_PHRASE})\\s+(mill[oó]n(?:es)?|palos?|mil(?:es)?|lu(?:ca|quita)s?|lks?|barras?)\\b${BARRAS_FOOD_GUARD}`, 'i'),
     (m) => {
       const val = parseSpanishUnder1000(m[1]);
       if (!val) return NaN;
       const unit = stripAccents(m[2]).toLowerCase();
       if (unit.startsWith('millon') || unit.startsWith('palo')) return val * 1_000_000;
+      if (unit.startsWith('barra')) return normalizePesoAmount(val);
       return val * 1_000;
     }
   );
   if (res) return res;
 
-  // 7. Standalone "millón" / "palo" / "mil" / "luca"
-  res = tryMatch(/\b(mill[oó]n|palo|mil|luca)\b/i, (m) => {
+  // 7. Standalone "millón" / "palo" / "mil" / "luca" / "luquita" (NOT "barra")
+  res = tryMatch(/\b(mill[oó]n|palo|mil|luca|luquita)\b/i, (m) => {
     const unit = stripAccents(m[1]).toLowerCase();
     if (unit === 'millon' || unit === 'palo') return 1_000_000;
     return 1_000;
   });
   if (res) return res;
 
-  // 8. Formatted currency or explicit peso amounts: "$18.500", "2.500.000", "15.000", "6000 pesos", "15000"
-  res = tryMatch(
-    /(?:\$\s*)?(\d{1,3}(?:\.\d{3})+|\d{1,3}(?:,\d{3})+|\d{3,})(?:\s*(?:pesos?|barras?|cop))?\b/i,
-    (m) => parseNumericToken(m[1])
-  );
-  if (res) return res;
+  // 8a. Formatted currency or >= 1000 peso amounts: "$18.500", "2.500.000", "15.000", "1000 pesos", "15000"
+  {
+    const re8a = /(\$\s*)?(\d{1,3}(?:\.\d{3})+|\d{1,3}(?:,\d{3})+|\d{4,})(\s*(?:pesos?|cop))?(?=$|[^a-zA-ZáéíóúñÁÉÍÓÚÑ0-9])/gi;
+    let m;
+    while ((m = re8a.exec(original)) !== null) {
+      const hasDollar = Boolean(m[1]);
+      const hasUnit = Boolean(m[3]);
+      const before = original.slice(0, m.index);
+      const after = original.slice(m.index + m[0].length);
+      if (!hasDollar && !hasUnit) {
+        if (BARE_UNIT_FOLLOW_RE.test(after)) continue;
+        if (BARE_YEAR_PREFIX_RE.test(before)) continue;
+      }
+      const val = parseNumericToken(m[2]);
+      const hit = makeResult(m.index, m.index + m[0].length, val);
+      if (hit) return hit;
+    }
+  }
 
-  // 9. Explicit small peso numbers with unit or Spanish words + pesos: "$50", "50 pesos", "quinientos pesos"
+  // 8b. Explicit "$" or "pesos"/"cop" with sub-1000 (or Spanish words): "$250", "$3", "3 pesos", "tres pesos", "quinientos pesos"
   res = tryMatch(
-    new RegExp(`(?:\\$\\s*(\\d+)|(\\d+|${SPANISH_NUM_PHRASE})\\s*(?:pesos?|barras?|cop))\\b`, 'i'),
+    new RegExp(`(?:\\$\\s*(\\d+(?:[.,]\\d{1,2})?)|(\\d+(?:[.,]\\d{1,2})?|${SPANISH_NUM_PHRASE})\\s*(?:pesos?|cop))\\b`, 'i'),
     (m) => {
-      if (m[1]) return Number(m[1]);
+      if (m[1]) return normalizePesoAmount(parseNumericToken(m[1]));
       const raw = m[2];
-      return /^\d+$/.test(raw) ? Number(raw) : parseSpanishUnder1000(raw);
+      const val = /^\d/.test(raw) ? parseNumericToken(raw) : parseSpanishUnder1000(raw);
+      return normalizePesoAmount(val);
     }
   );
   if (res) return res;
+
+  // 9. Bare integer 1..999 meaning thousands ONLY when not touching symbols/letters/dates/quantities
+  {
+    const reBare = /\b(\d{1,3})\b/g;
+    let best = null;
+    let m;
+    while ((m = reBare.exec(original)) !== null) {
+      const num = Number(m[1]);
+      if (!Number.isInteger(num) || num <= 0 || num >= 1000) continue;
+      const start = m.index;
+      const end = start + m[0].length;
+      const charBefore = start > 0 ? original[start - 1] : '';
+      const charAfter = end < original.length ? original[end] : '';
+      if (charBefore && /[\/\-\:\.,#%0-9a-zA-ZáéíóúñÁÉÍÓÚÑ]/.test(charBefore)) continue;
+      if (charAfter && /[\/\-\:\.,#%0-9a-zA-ZáéíóúñÁÉÍÓÚÑ]/.test(charAfter)) continue;
+
+      const normBefore = stripAccents(original.slice(0, start)).toLowerCase().trim();
+      const rawAfter = original.slice(end);
+      const normAfter = stripAccents(rawAfter).toLowerCase().trim();
+      if (BARE_PREFIX_REJECT_RE.test(normBefore)) continue;
+      if (/(?:^|\s)el$/.test(normBefore) && (!normAfter || DATE_MONTH_SUFFIX_RE.test(normAfter))) continue;
+      if (!passesBareAmountSuffix(rawAfter)) continue;
+
+      const score = STRONG_MONEY_CUE_RE.test(normBefore) ? 2 : 1;
+      if (!best || score > best.score) {
+        best = { score, start, end, amount: num * 1_000 };
+      }
+    }
+    if (best) return makeResult(best.start, best.end, best.amount);
+  }
+
+  // 9b. Bare Spanish number word (>= 2, excluding un/una/uno) after a strong money cue with safe connector suffix
+  {
+    const reWord = new RegExp(`\\b(${SPANISH_NUM_PHRASE})\\b`, 'gi');
+    let m;
+    while ((m = reWord.exec(original)) !== null) {
+      const phraseRaw = m[1];
+      const firstWord = stripAccents(phraseRaw).toLowerCase().split(/\s+/)[0];
+      if (firstWord === 'un' || firstWord === 'una' || firstWord === 'uno') continue;
+      const val = parseSpanishUnder1000(phraseRaw);
+      if (!val || val < 2 || val >= 1000) continue;
+      const start = m.index;
+      const end = start + m[0].length;
+      const normBefore = stripAccents(original.slice(0, start)).toLowerCase().trim();
+      if (!STRONG_MONEY_CUE_RE.test(normBefore)) continue;
+      if (!passesBareAmountSuffix(original.slice(end))) continue;
+      return makeResult(start, end, val * 1_000);
+    }
+  }
 
   return { amount: null, matchedText: '', cleanedText: original };
 }
@@ -1154,7 +1249,7 @@ function cleanNoteText(text, type, accounts = DEFAULT_ACCOUNTS, extraPhrasesToSt
     /(^|[\s,.;:!?])(?:me\s+(?:entraron|entr[oó]|pagaron|pag[oó]|consignaron|transfirieron|lleg[oó]|llegaron|depositaron|cobraron|dieron|regalaron)|gast[eé]|gasto|pagu[eé]|pago|compr[eé]|compro|recib[ií]|cobr[eé]|gan[eé]|vend[ií]|transfer[ií]|pas[eé]|mov[ií]|consign[eé]|saqu[eé]|retir[eé]|met[ií]|envi[eé]|ped[ií]|abon[eé]|cancel[eé]|sald[eé]|liquid[eé]|todo|todos)(?=$|[\s,.;:!?])/gi,
     '$1 '
   );
-  out = out.replace(/(^|[\s,.;:!?])(?:pesos?|barras?|cop|plata|dinero|la\s+cuota|el\s+extracto|la\s+deuda|el\s+saldo)(?=$|[\s,.;:!?])/gi, '$1 ');
+  out = out.replace(/(^|[\s,.;:!?])(?:pesos?|barras?|lucas?|luquitas?|cop|plata|dinero|la\s+cuota|el\s+extracto|la\s+deuda|el\s+saldo)(?=$|[\s,.;:!?])/gi, '$1 ');
   out = out.replace(/[.,;:!?()[\]{}"']+/g, ' ');
   out = out.replace(/\s+/g, ' ').trim();
   for (let pass = 0; pass < 3; pass += 1) {

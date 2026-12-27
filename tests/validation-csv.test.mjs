@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 
 import { DEFAULT_ACCOUNTS, DEFAULT_CATEGORIES } from '../src/core/constants.js';
 import { getCurrentMonthColombia, getTodayColombia, isValidISODate } from '../src/core/colombia-time.js';
-import { formatCOP, formatCompactCOP, formatSignedCOP, parseCOPInput, parseSignedCOPInput } from '../src/core/currency.js';
+import { formatCOP, formatCompactCOP, formatInputDigitsCOP, formatSignedCOP, parseCOPInput, parseSignedCOPInput, sanitizeDigitsOnly } from '../src/core/currency.js';
 import { exportTransactionsToCSV, parseTransactionsFromCSV } from '../src/core/csv.js';
 import {
   findPotentialDuplicate,
@@ -54,6 +54,20 @@ describe('Colombia timezone & currency helpers', () => {
     assert.equal(formatSignedCOP(15000, 'income'), '+$15.000');
     assert.equal(formatCompactCOP(1500000), '$1,5M');
     assert.equal(formatCompactCOP(450000), '$450 mil');
+  });
+
+  it('sanitizes digits strictly without letters, symbols, or scientific notation', () => {
+    assert.equal(sanitizeDigitsOnly('abc-$12,345.67!'), '1234567');
+    assert.equal(sanitizeDigitsOnly('000450'), '450');
+    assert.equal(sanitizeDigitsOnly('000'), '0');
+    assert.equal(sanitizeDigitsOnly('abc'), '');
+    assert.equal(sanitizeDigitsOnly('12345678901234567890', { maxDigits: 12 }), '123456789012');
+    assert.equal(sanitizeDigitsOnly('9a8b7', { maxDigits: 2 }), '98');
+
+    assert.equal(formatInputDigitsCOP('abc-$250.000'), '250.000');
+    assert.equal(formatInputDigitsCOP('0001500'), '1.500');
+    assert.equal(formatInputDigitsCOP('1234567890123456789012345'), '123.456.789.012');
+    assert.equal(formatInputDigitsCOP('999999999999999999999', { maxDigits: 20 }), '99.999.999.999.999.999.999');
   });
 });
 
@@ -204,10 +218,10 @@ describe('Static offline & GitHub Pages integrity', () => {
     }
   });
 
-  it('verifies sw.js uses versioned >= v3 cache, cache:reload install, SKIP_WAITING, network-first, and never touches IndexedDB', () => {
+  it('verifies sw.js uses versioned >= v4 cache, cache:reload install, SKIP_WAITING, network-first, and never touches IndexedDB', () => {
     const swText = fs.readFileSync(path.join(REPO_ROOT, 'sw.js'), 'utf8');
     const verMatch = /CACHE_VERSION\s*=\s*'v(\d+)'/.exec(swText);
-    assert.ok(verMatch && Number(verMatch[1]) >= 3, 'CACHE_VERSION must be >= v3');
+    assert.ok(verMatch && Number(verMatch[1]) >= 4, 'CACHE_VERSION must be >= v4');
     assert.match(swText, /SKIP_WAITING/);
     assert.match(swText, /cache:\s*'reload'/);
     assert.match(swText, /cache:\s*'no-cache'/);
@@ -216,6 +230,7 @@ describe('Static offline & GitHub Pages integrity', () => {
     assert.ok(!/indexedDB/i.test(withoutPrecachePath), 'sw.js must never touch or delete IndexedDB');
     assert.ok(swText.includes('./src/services/storage-persistence.js'));
     assert.ok(swText.includes('./src/db/migrations.js'));
+    assert.ok(swText.includes('./src/ui/numeric-input.js'));
   });
 });
 
