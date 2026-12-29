@@ -11,11 +11,12 @@ import {
   deleteByKey,
   getAll,
   getByKey,
+  mergeStoresAtomic,
   putMany,
   putOne,
   replaceStoresAtomic,
 } from './indexeddb.js';
-import { migrateDataToV2 } from './migrations.js';
+import { migrateDataToV2, migrateDataToV3 } from './migrations.js';
 
 function sortByOrder(list) {
   return [...list].sort((a, b) => (a.order ?? 99) - (b.order ?? 99));
@@ -65,19 +66,36 @@ export async function initRepository() {
     }
   }
 
-  if (!freshAccountsSeed) {
-    const migrated = migrateDataToV2({ accounts, categories, settings });
-    accounts = migrated.accounts;
-    categories = migrated.categories;
-    settings = migrated.settings;
+  let recurring = await getAll(STORES.RECURRING);
 
-    if (migrated.changedAccounts.length > 0) {
-      await putMany(STORES.ACCOUNTS, migrated.changedAccounts);
+  if (!freshAccountsSeed) {
+    const migratedV2 = migrateDataToV2({ accounts, categories, settings });
+    accounts = migratedV2.accounts;
+    categories = migratedV2.categories;
+    settings = migratedV2.settings;
+
+    if (migratedV2.changedAccounts.length > 0) {
+      await putMany(STORES.ACCOUNTS, migratedV2.changedAccounts);
     }
-    if (migrated.changedCategories.length > 0) {
-      await putMany(STORES.CATEGORIES, migrated.changedCategories);
+    if (migratedV2.changedCategories.length > 0) {
+      await putMany(STORES.CATEGORIES, migratedV2.changedCategories);
     }
-    if (migrated.settingsChanged) {
+    if (migratedV2.settingsChanged) {
+      settingsDirty = true;
+    }
+
+    const migratedV3 = migrateDataToV3({ accounts, categories, recurring, settings });
+    accounts = migratedV3.accounts;
+    recurring = migratedV3.recurring;
+    settings = migratedV3.settings;
+
+    if (migratedV3.changedAccounts.length > 0) {
+      await putMany(STORES.ACCOUNTS, migratedV3.changedAccounts);
+    }
+    if (migratedV3.changedRecurring.length > 0) {
+      await putMany(STORES.RECURRING, migratedV3.changedRecurring);
+    }
+    if (migratedV3.settingsChanged) {
       settingsDirty = true;
     }
   }
@@ -86,11 +104,10 @@ export async function initRepository() {
     await putOne(STORES.SETTINGS, settings);
   }
 
-  const [transactions, budgets, goals, recurring, learnedRules] = await Promise.all([
+  const [transactions, budgets, goals, learnedRules] = await Promise.all([
     getAll(STORES.TRANSACTIONS),
     getAll(STORES.BUDGETS),
     getAll(STORES.GOALS),
-    getAll(STORES.RECURRING),
     getAll(STORES.LEARNED_RULES),
   ]);
 
@@ -127,7 +144,7 @@ export const deleteLearnedRuleRecord = (id) => deleteByKey(STORES.LEARNED_RULES,
 
 export const saveSettingsRecord = (settings) => putOne(STORES.SETTINGS, settings);
 
-export async function exportFullBackup() {
+export async function buildBackupPayload() {
   const [accounts, categories, transactions, budgets, goals, recurring, learnedRules, settings] = await Promise.all([
     getAll(STORES.ACCOUNTS),
     getAll(STORES.CATEGORIES),
@@ -140,14 +157,6 @@ export async function exportFullBackup() {
   ]);
 
   const exportedAt = getColombiaISO();
-  const updatedSettings = {
-    ...DEFAULT_SETTINGS,
-    ...(settings || {}),
-    lastBackupAt: exportedAt,
-    backupReminderSnoozedUntil: null,
-  };
-  await putOne(STORES.SETTINGS, updatedSettings);
-
   const payload = {
     app: APP_NAME,
     schemaVersion: SCHEMA_VERSION,
@@ -159,9 +168,30 @@ export async function exportFullBackup() {
     goals,
     recurring,
     learnedRules,
-    settings: updatedSettings,
+    settings: {
+      ...DEFAULT_SETTINGS,
+      ...(settings || {}),
+    },
   };
+  return { payload, exportedAt };
+}
 
+export async function markBackupCompleted(exportedAt = getColombiaISO()) {
+  const settings = await getByKey(STORES.SETTINGS, DEFAULT_SETTINGS.id);
+  const updatedSettings = {
+    ...DEFAULT_SETTINGS,
+    ...(settings || {}),
+    lastBackupAt: exportedAt,
+    backupReminderSnoozedUntil: null,
+  };
+  await putOne(STORES.SETTINGS, updatedSettings);
+  return updatedSettings;
+}
+
+export async function exportFullBackup() {
+  const { payload, exportedAt } = await buildBackupPayload();
+  const updatedSettings = await markBackupCompleted(exportedAt);
+  payload.settings = updatedSettings;
   return { payload, updatedSettings };
 }
 
@@ -188,7 +218,7 @@ export async function importFullBackup(payload, mode = 'replace') {
       firstUsedAt: payload.settings?.firstUsedAt || nowISO,
       lastBackupAt: nowISO,
       backupReminderSnoozedUntil: null,
-      schemaMigratedVersion: incomingSchemaVer >= 2 ? SCHEMA_VERSION : 1,
+      schemaMigratedVersion: incomingSchemaVer >= 3 ? SCHEMA_VERSION : incomingSchemaVer >= 2 ? 2 : 1,
     };
 
     await replaceStoresAtomic({
@@ -202,22 +232,22 @@ export async function importFullBackup(payload, mode = 'replace') {
       [STORES.SETTINGS]: [nextSettings],
     });
   } else {
-    // Merge mode: putMany upserts by primary key preserving existing records not in payload
-    await Promise.all([
-      putMany(STORES.ACCOUNTS, incomingAccounts),
-      putMany(STORES.CATEGORIES, incomingCategories),
-      putMany(STORES.TRANSACTIONS, incomingTransactions),
-      putMany(STORES.BUDGETS, incomingBudgets),
-      putMany(STORES.GOALS, incomingGoals),
-      putMany(STORES.RECURRING, incomingRecurring),
-      putMany(STORES.LEARNED_RULES, incomingRules),
-    ]);
     const currentSettings = (await getByKey(STORES.SETTINGS, DEFAULT_SETTINGS.id)) || DEFAULT_SETTINGS;
-    await putOne(STORES.SETTINGS, {
+    const mergedSettings = {
       ...DEFAULT_SETTINGS,
       ...currentSettings,
       lastBackupAt: nowISO,
       backupReminderSnoozedUntil: null,
+    };
+    await mergeStoresAtomic({
+      [STORES.ACCOUNTS]: incomingAccounts,
+      [STORES.CATEGORIES]: incomingCategories,
+      [STORES.TRANSACTIONS]: incomingTransactions,
+      [STORES.BUDGETS]: incomingBudgets,
+      [STORES.GOALS]: incomingGoals,
+      [STORES.RECURRING]: incomingRecurring,
+      [STORES.LEARNED_RULES]: incomingRules,
+      [STORES.SETTINGS]: [mergedSettings],
     });
   }
 

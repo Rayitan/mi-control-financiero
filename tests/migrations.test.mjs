@@ -109,3 +109,73 @@ describe('migrateDataToV2', () => {
     assert.equal(second.accounts.length, first.accounts.length);
   });
 });
+
+import { migrateDataToV3 } from '../src/db/migrations.js';
+
+describe('migrateDataToV3', () => {
+  it('adds credit card optional fields, recurring kind, and privacy/PIN defaults without overwriting user values', () => {
+    const res = migrateDataToV3({
+      accounts: [
+        { id: 'nequi', name: 'Nequi', kind: 'asset', initialBalance: 100000 },
+        { id: 'tc_nu', name: 'Tarjeta Nu', kind: 'credit', initialBalance: -50000 },
+        { id: 'tc_custom', name: 'Visa', kind: 'credit', initialBalance: 0, creditLimit: 3000000, cutoffDay: 12, paymentDueDay: 2 },
+      ],
+      categories: [{ id: 'alimentacion', name: 'Alimentación', type: 'expense' }],
+      recurring: [
+        { id: 'r1', name: 'Arriendo', amount: 1200000 },
+        { id: 'r2', name: 'Salario', amount: 3000000, kind: 'income' },
+      ],
+      settings: { id: 'app_settings', theme: 'dark', autoPrivacyOnHide: true },
+    });
+
+    assert.equal(res.settingsChanged, true);
+    assert.equal(res.settings.schemaMigratedVersion, 3);
+    assert.equal(res.settings.theme, 'dark');
+    assert.equal(res.settings.autoPrivacyOnHide, true);
+    assert.equal(res.settings.pinEnabled, false);
+    assert.equal(res.settings.pinHash, null);
+    assert.equal(res.settings.pinSalt, null);
+
+    const byId = Object.fromEntries(res.accounts.map((a) => [a.id, a]));
+    assert.equal(byId.tc_nu.creditLimit, null);
+    assert.equal(byId.tc_nu.cutoffDay, null);
+    assert.equal(byId.tc_nu.paymentDueDay, null);
+    assert.equal(byId.tc_custom.creditLimit, 3000000);
+    assert.equal(byId.tc_custom.cutoffDay, 12);
+    assert.equal(byId.tc_custom.paymentDueDay, 2);
+
+    assert.equal(res.recurring[0].kind, 'expense');
+    assert.equal(res.recurring[1].kind, 'income');
+
+    const second = migrateDataToV3({
+      accounts: res.accounts,
+      categories: res.categories,
+      recurring: res.recurring,
+      settings: res.settings,
+    });
+    assert.equal(second.settingsChanged, false);
+    assert.equal(second.changedAccounts.length, 0);
+    assert.equal(second.changedRecurring.length, 0);
+  });
+
+  it('chains v1 -> v2 -> v3 preserving all balances and accounts', () => {
+    const v2 = migrateDataToV2({
+      accounts: [
+        { id: 'efectivo', name: 'Efectivo', initialBalance: 25000, order: 1 },
+        { id: 'daviplata', name: 'Daviplata', initialBalance: 50000, order: 2 },
+        { id: 'banco', name: 'Banco', initialBalance: 400000, order: 3 },
+      ],
+      settings: { id: 'app_settings', theme: 'light' },
+    });
+    const v3 = migrateDataToV3({
+      accounts: v2.accounts,
+      categories: v2.categories,
+      recurring: [],
+      settings: v2.settings,
+    });
+    assert.equal(v3.settings.schemaMigratedVersion, 3);
+    assert.equal(v3.accounts.find((a) => a.id === 'daviplata').initialBalance, 50000);
+    assert.equal(v3.accounts.find((a) => a.id === 'banco').name, 'Bancolombia (ahorros)');
+    assert.ok('creditLimit' in v3.accounts.find((a) => a.id === 'tc_bancolombia'));
+  });
+});

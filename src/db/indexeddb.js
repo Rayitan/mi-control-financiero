@@ -194,3 +194,18 @@ export async function replaceStoresAtomic(storeDataMap) {
     }
   });
 }
+
+export async function mergeStoresAtomic(storeDataMap) {
+  const storeNames = Object.keys(storeDataMap);
+  if (storeNames.length === 0) return;
+  const db = await openDatabase();
+  await runTx(db, storeNames, 'readwrite', (tx) => {
+    for (const name of storeNames) {
+      const store = tx.objectStore(name);
+      const items = storeDataMap[name] || [];
+      for (const item of items) {
+        store.put(item);
+      }
+    }
+  });
+}

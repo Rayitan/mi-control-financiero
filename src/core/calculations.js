@@ -3,6 +3,7 @@ import {
   addDays,
   addMonths,
   clampDayToMonth,
+  daysInMonth,
   diffDays,
   formatMonthLabel,
   getISOWeekKey,
@@ -116,13 +117,17 @@ export function filterExpensesForDashboard(
 /**
  * Monthly summary (strictly excludes transfers).
  */
-export function calculateMonthlySummary(transactions = [], monthKey) {
+export function calculateMonthlySummary(transactions = [], monthKey, { maxDay = null } = {}) {
   let income = 0;
   let expense = 0;
   let count = 0;
 
   for (const tx of transactions) {
     if (getMonthKeyFromDate(tx.date) !== monthKey) continue;
+    if (maxDay !== null) {
+      const day = Number(String(tx.date || '').slice(8, 10));
+      if (day > maxDay) continue;
+    }
     if (tx.type === 'transfer') continue;
     const amount = Math.round(Number(tx.amount) || 0);
     if (tx.type === 'income') {
@@ -148,19 +153,39 @@ function calcPercentChange(currentVal, prevVal) {
   return Math.round(((currentVal - prevVal) / prevVal) * 100);
 }
 
-export function compareWithPreviousMonth(transactions = [], monthKey) {
+export function compareWithPreviousMonth(transactions = [], monthKey, { todayColombia = getTodayColombia() } = {}) {
   const previousMonthKey = addMonths(monthKey, -1);
   const current = calculateMonthlySummary(transactions, monthKey);
   const previous = calculateMonthlySummary(transactions, previousMonthKey);
+
+  let isMTD = false;
+  let mtdDay = null;
+  let cmpCurrent = current;
+  let cmpPrevious = previous;
+
+  if (isValidISODate(todayColombia) && todayColombia.slice(0, 7) === monthKey) {
+    const [cy, cm, cd] = todayColombia.split('-').map(Number);
+    const curMonthDays = daysInMonth(cy, cm);
+    if (cd < curMonthDays) {
+      const [py, pm] = previousMonthKey.split('-').map(Number);
+      const prevMaxDay = Math.min(cd, daysInMonth(py, pm));
+      isMTD = true;
+      mtdDay = cd;
+      cmpCurrent = calculateMonthlySummary(transactions, monthKey, { maxDay: cd });
+      cmpPrevious = calculateMonthlySummary(transactions, previousMonthKey, { maxDay: prevMaxDay });
+    }
+  }
 
   return {
     current,
     previous,
     previousMonthKey,
-    expenseDelta: current.expense - previous.expense,
-    expensePercent: calcPercentChange(current.expense, previous.expense),
-    incomeDelta: current.income - previous.income,
-    incomePercent: calcPercentChange(current.income, previous.income),
+    isMTD,
+    mtdDay,
+    expenseDelta: cmpCurrent.expense - cmpPrevious.expense,
+    expensePercent: calcPercentChange(cmpCurrent.expense, cmpPrevious.expense),
+    incomeDelta: cmpCurrent.income - cmpPrevious.income,
+    incomePercent: calcPercentChange(cmpCurrent.income, cmpPrevious.income),
   };
 }
 
@@ -265,19 +290,36 @@ export function calculatePaymentMethodBreakdown(
  * Last 6 consecutive months ending at endMonthKey (oldest -> newest).
  */
 export function calculateSixMonthEvolution(transactions = [], endMonthKey) {
+  const buckets = new Map();
   const result = [];
   for (let i = 5; i >= 0; i -= 1) {
     const mk = addMonths(endMonthKey, -i);
-    const summary = calculateMonthlySummary(transactions, mk);
-    result.push({
+    const entry = {
       monthKey: mk,
       label: formatMonthLabel(mk, true).split(' ')[0],
       fullLabel: formatMonthLabel(mk, false),
-      income: summary.income,
-      expense: summary.expense,
-      net: summary.net,
-    });
+      income: 0,
+      expense: 0,
+      net: 0,
+    };
+    buckets.set(mk, entry);
+    result.push(entry);
   }
+
+  for (const tx of transactions) {
+    if (tx.type === 'transfer') continue;
+    const mk = getMonthKeyFromDate(tx.date);
+    const bucket = buckets.get(mk);
+    if (!bucket) continue;
+    const amount = Math.round(Number(tx.amount) || 0);
+    if (tx.type === 'income') bucket.income += amount;
+    else if (tx.type === 'expense') bucket.expense += amount;
+  }
+
+  for (const entry of result) {
+    entry.net = entry.income - entry.expense;
+  }
+
   return result;
 }
 
@@ -383,9 +425,68 @@ function pad2(n) {
   return String(n).padStart(2, '0');
 }
 
+function isPeriodPaid(paidPeriods, periodKey) {
+  if (!Array.isArray(paidPeriods)) return false;
+  return paidPeriods.some((entry) => (typeof entry === 'string' ? entry === periodKey : entry?.periodKey === periodKey));
+}
+
+function computePeriodForRef(freq, dueDay, dueMonth, year, month, day) {
+  if (freq === 'semanal') {
+    const refIso = `${year}-${pad2(month)}-${pad2(day)}`;
+    const periodKey = getISOWeekKey(refIso);
+    const targetIsoWeekday = dueDay >= 1 && dueDay <= 7 ? dueDay : 1;
+    const utcMid = new Date(Date.UTC(year, month - 1, day));
+    const currentIsoWeekday = utcMid.getUTCDay() || 7;
+    const dueDate = addDays(refIso, targetIsoWeekday - currentIsoWeekday);
+    return { periodKey, dueDate };
+  }
+  if (freq === 'quincenal') {
+    const isFirstHalf = day <= 15;
+    const periodKey = `${year}-${pad2(month)}-Q${isFirstHalf ? '1' : '2'}`;
+    if (isFirstHalf) {
+      const clamped = Math.min(dueDay, 15);
+      return { periodKey, dueDate: `${year}-${pad2(month)}-${pad2(clamped)}` };
+    }
+    const rawSecond = dueDay <= 15 ? dueDay + 15 : dueDay;
+    const clamped = clampDayToMonth(year, month, rawSecond);
+    return { periodKey, dueDate: `${year}-${pad2(month)}-${pad2(clamped)}` };
+  }
+  if (freq === 'anual') {
+    const safeMonth = Math.max(1, Math.min(12, Number(dueMonth) || 1));
+    const periodKey = `${year}`;
+    const clamped = clampDayToMonth(year, safeMonth, dueDay);
+    return { periodKey, dueDate: `${year}-${pad2(safeMonth)}-${pad2(clamped)}` };
+  }
+  const periodKey = `${year}-${pad2(month)}`;
+  const clamped = clampDayToMonth(year, month, dueDay);
+  return { periodKey, dueDate: `${year}-${pad2(month)}-${pad2(clamped)}` };
+}
+
+function computeNextPeriodRef(freq, year, month, day) {
+  const refIso = `${year}-${pad2(month)}-${pad2(day)}`;
+  if (freq === 'semanal') {
+    const nextIso = addDays(refIso, 7);
+    const [ny, nm, nd] = nextIso.split('-').map(Number);
+    return [ny, nm, nd];
+  }
+  if (freq === 'quincenal') {
+    if (day <= 15) return [year, month, 16];
+    const nextMk = addMonths(`${year}-${pad2(month)}`, 1);
+    const [ny, nm] = nextMk.split('-').map(Number);
+    return [ny, nm, 1];
+  }
+  if (freq === 'anual') {
+    return [year + 1, month, day];
+  }
+  const nextMk = addMonths(`${year}-${pad2(month)}`, 1);
+  const [ny, nm] = nextMk.split('-').map(Number);
+  return [ny, nm, 1];
+}
+
 /**
  * Determine current billing period, due date, and alert status for a recurring fixed payment.
  * Supports: 'mensual', 'quincenal', 'semanal', 'anual'.
+ * When the current period is paid, also previews the next period if it falls within notifyDaysBefore.
  */
 export function getRecurringDueInfo(item, todayColombia = getTodayColombia()) {
   const today = isValidISODate(todayColombia) ? todayColombia : getTodayColombia();
@@ -395,46 +496,35 @@ export function getRecurringDueInfo(item, todayColombia = getTodayColombia()) {
   const notifyDays = Math.max(0, Math.min(30, Number(item.notifyDaysBefore ?? 3)));
   const dueDay = Math.max(1, Math.min(31, Number(item.dueDay) || 1));
 
-  let periodKey;
-  let dueDate;
-
-  if (freq === 'semanal') {
-    periodKey = getISOWeekKey(today);
-    // dueDay: 1 (Mon) .. 7 (Sun)
-    const targetIsoWeekday = dueDay >= 1 && dueDay <= 7 ? dueDay : 1;
-    const utcMid = new Date(Date.UTC(y, m - 1, d));
-    const currentIsoWeekday = utcMid.getUTCDay() || 7;
-    dueDate = addDays(today, targetIsoWeekday - currentIsoWeekday);
-  } else if (freq === 'quincenal') {
-    const isFirstHalf = d <= 15;
-    periodKey = `${y}-${pad2(m)}-Q${isFirstHalf ? '1' : '2'}`;
-    if (isFirstHalf) {
-      const clamped = Math.min(dueDay, 15);
-      dueDate = `${y}-${pad2(m)}-${pad2(clamped)}`;
-    } else {
-      const rawSecond = dueDay <= 15 ? dueDay + 15 : dueDay;
-      const clamped = clampDayToMonth(y, m, rawSecond);
-      dueDate = `${y}-${pad2(m)}-${pad2(clamped)}`;
-    }
-  } else if (freq === 'anual') {
-    const dueMonth = Math.max(1, Math.min(12, Number(item.dueMonth) || 1));
-    periodKey = `${y}`;
-    const clamped = clampDayToMonth(y, dueMonth, dueDay);
-    dueDate = `${y}-${pad2(dueMonth)}-${pad2(clamped)}`;
-  } else {
-    // mensual
-    periodKey = `${y}-${pad2(m)}`;
-    const clamped = clampDayToMonth(y, m, dueDay);
-    dueDate = `${y}-${pad2(m)}-${pad2(clamped)}`;
-  }
-
-  const isPaid = paidPeriods.includes(periodKey);
+  const { periodKey, dueDate } = computePeriodForRef(freq, dueDay, item.dueMonth, y, m, d);
+  const isPaid = isPeriodPaid(paidPeriods, periodKey);
   const daysUntil = diffDays(today, dueDate);
 
-  let status = 'scheduled';
   if (isPaid) {
-    status = 'paid';
-  } else if (daysUntil < 0) {
+    const [ny, nm, nd] = computeNextPeriodRef(freq, y, m, d);
+    const next = computePeriodForRef(freq, dueDay, item.dueMonth, ny, nm, nd);
+    const nextPaid = isPeriodPaid(paidPeriods, next.periodKey);
+    const nextDaysUntil = diffDays(today, next.dueDate);
+    if (!nextPaid && nextDaysUntil >= 0 && nextDaysUntil <= notifyDays) {
+      return {
+        periodKey: next.periodKey,
+        dueDate: next.dueDate,
+        daysUntil: nextDaysUntil,
+        isPaid: false,
+        status: nextDaysUntil === 0 ? 'due_today' : 'upcoming',
+      };
+    }
+    return {
+      periodKey,
+      dueDate,
+      daysUntil,
+      isPaid: true,
+      status: 'paid',
+    };
+  }
+
+  let status = 'scheduled';
+  if (daysUntil < 0) {
     status = 'overdue';
   } else if (daysUntil === 0) {
     status = 'due_today';
@@ -446,7 +536,7 @@ export function getRecurringDueInfo(item, todayColombia = getTodayColombia()) {
     periodKey,
     dueDate,
     daysUntil,
-    isPaid,
+    isPaid: false,
     status,
   };
 }
@@ -516,6 +606,22 @@ export function shouldShowBackupReminder(settings = {}, transactionsCount = 0, t
   return { show: false, reason: 'below_threshold', daysSinceBackup: null };
 }
 
+const searchHaystackCache = new WeakMap();
+
+function getSearchHaystack(tx, categoriesMap, accountsMap) {
+  const catName = tx.type === 'transfer'
+    ? 'transferencia'
+    : (categoriesMap[tx.categoryId]?.name || '');
+  const srcName = accountsMap[tx.accountId]?.name || '';
+  const dstName = tx.toAccountId ? (accountsMap[tx.toAccountId]?.name || '') : '';
+  const sig = `${tx.note || ''}|${catName}|${srcName}|${dstName}|${tx.date || ''}`;
+  const cached = searchHaystackCache.get(tx);
+  if (cached && cached.sig === sig) return cached.haystack;
+  const haystack = normalizeText(`${tx.note || ''} ${catName} ${srcName} ${dstName} ${tx.date || ''}`);
+  searchHaystackCache.set(tx, { sig, haystack });
+  return haystack;
+}
+
 /**
  * Filter and sort transactions (newest date first, then latest createdAt).
  */
@@ -545,12 +651,7 @@ export function filterTransactions(transactions = [], filters = {}, { categories
     if (dateTo && isValidISODate(dateTo) && tx.date > dateTo) return false;
 
     if (queryNorm || queryDigits) {
-      const catName = tx.type === 'transfer'
-        ? 'transferencia'
-        : (categoriesMap[tx.categoryId]?.name || '');
-      const srcName = accountsMap[tx.accountId]?.name || '';
-      const dstName = tx.toAccountId ? (accountsMap[tx.toAccountId]?.name || '') : '';
-      const haystack = normalizeText(`${tx.note || ''} ${catName} ${srcName} ${dstName} ${tx.date || ''}`);
+      const haystack = getSearchHaystack(tx, categoriesMap, accountsMap);
       const matchesText = queryNorm ? haystack.includes(queryNorm) : false;
       const matchesAmount = queryDigits.length >= 2 && String(Math.round(tx.amount || 0)).includes(queryDigits);
       if (!matchesText && !matchesAmount) return false;
@@ -559,10 +660,104 @@ export function filterTransactions(transactions = [], filters = {}, { categories
     return true;
   });
 
+  const sortBy = filters.sortBy || 'date_desc';
   filtered.sort((a, b) => {
+    if (sortBy === 'amount_desc') {
+      const diff = (Number(b.amount) || 0) - (Number(a.amount) || 0);
+      if (diff !== 0) return diff;
+    } else if (sortBy === 'amount_asc') {
+      const diff = (Number(a.amount) || 0) - (Number(b.amount) || 0);
+      if (diff !== 0) return diff;
+    }
     if (a.date !== b.date) return b.date.localeCompare(a.date);
     return String(b.createdAt || '').localeCompare(String(a.createdAt || ''));
   });
 
   return filtered;
+}
+
+/**
+ * Compute daily spending pace and projected month-end total.
+ */
+export function calculateMonthlyPace(
+  transactions = [],
+  monthKey,
+  { totalBudgetLimit = 0, todayColombia = getTodayColombia() } = {}
+) {
+  const [y, m] = String(monthKey || '').split('-').map(Number);
+  const daysTotal = y && m ? daysInMonth(y, m) : 30;
+  const isCurrentMonth = isValidISODate(todayColombia) && todayColombia.slice(0, 7) === monthKey;
+  const daysElapsed = isCurrentMonth
+    ? Math.max(1, Math.min(daysTotal, Number(todayColombia.slice(8, 10))))
+    : daysTotal;
+  const daysRemaining = Math.max(0, daysTotal - daysElapsed);
+
+  const summary = calculateMonthlySummary(transactions, monthKey);
+  const spent = summary.expense;
+  const dailyAverage = Math.round(spent / daysElapsed);
+  const projectedTotal = isCurrentMonth ? Math.round(dailyAverage * daysTotal) : spent;
+  const limit = Math.max(0, Math.round(Number(totalBudgetLimit) || 0));
+  const dailyBudgetAvailable = limit > 0 && daysRemaining > 0
+    ? Math.max(0, Math.round((limit - spent) / daysRemaining))
+    : null;
+
+  return {
+    spent,
+    daysElapsed,
+    daysTotal,
+    daysRemaining,
+    isCurrentMonth,
+    dailyAverage,
+    projectedTotal,
+    dailyBudgetAvailable,
+  };
+}
+
+/**
+ * Generate upcoming/overdue payment due alerts for visible credit cards with debt > 0 and paymentDueDay configured.
+ */
+export function getCreditCardDueAlerts(
+  accounts = [],
+  balances = {},
+  todayColombia = getTodayColombia(),
+  notifyDays = 5
+) {
+  const today = isValidISODate(todayColombia) ? todayColombia : getTodayColombia();
+  const [y, m] = today.split('-').map(Number);
+  const prevMk = addMonths(`${y}-${pad2(m)}`, -1);
+  const nextMk = addMonths(`${y}-${pad2(m)}`, 1);
+  const [py, pm] = prevMk.split('-').map(Number);
+  const [ny, nm] = nextMk.split('-').map(Number);
+
+  const alerts = [];
+  for (const acc of accounts) {
+    if (acc.hidden || acc.kind !== 'credit') continue;
+    const dueDay = Number(acc.paymentDueDay);
+    if (!Number.isInteger(dueDay) || dueDay < 1 || dueDay > 31) continue;
+    const debt = Math.round(Number(balances?.creditDebtByAccount?.[acc.id]) || 0);
+    if (debt <= 0) continue;
+
+    const candidates = [
+      `${py}-${pad2(pm)}-${pad2(clampDayToMonth(py, pm, dueDay))}`,
+      `${y}-${pad2(m)}-${pad2(clampDayToMonth(y, m, dueDay))}`,
+      `${ny}-${pad2(nm)}-${pad2(clampDayToMonth(ny, nm, dueDay))}`,
+    ];
+
+    let best = null;
+    for (const dueDate of candidates) {
+      const daysUntil = diffDays(today, dueDate);
+      if (daysUntil >= -5 && daysUntil <= notifyDays) {
+        if (!best || Math.abs(daysUntil) < Math.abs(best.daysUntil)) {
+          best = { dueDate, daysUntil };
+        }
+      }
+    }
+    if (!best) continue;
+
+    const status = best.daysUntil < 0 ? 'overdue' : best.daysUntil === 0 ? 'due_today' : 'upcoming';
+    alerts.push({ account: acc, debt, dueDate: best.dueDate, daysUntil: best.daysUntil, status });
+  }
+
+  alerts.sort((a, b) => a.daysUntil - b.daysUntil);
+  return alerts;
 }

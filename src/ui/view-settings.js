@@ -14,6 +14,7 @@ import {
   formatStorageStatus,
 } from '../services/storage-persistence.js';
 import {
+  confirmBackupExported,
   createAccount,
   createCategory,
   deleteLearnedRule,
@@ -30,7 +31,13 @@ import {
   updateCategory,
   updateSettings,
 } from '../services/state.js';
-import { downloadTextFile, readFileAsText } from './file-utils.js';
+import {
+  createPinCredentials,
+  isPinSupported,
+  isValidPinFormat,
+  verifyPin,
+} from '../services/pin-lock.js';
+import { readFileAsText, saveOrShareTextFile } from './file-utils.js';
 import { escapeHtml, icon } from './icons.js';
 import { bindNumericInput } from './numeric-input.js';
 import { confirmDialog, openSheet } from './sheet.js';
@@ -47,6 +54,9 @@ function openAccountSheet(existing = null) {
   const initialLedger = Math.round(Number(existing?.initialBalance) || 0);
   let balSign = initialLedger < 0 ? -1 : 1;
   let balDigits = String(Math.abs(initialLedger));
+  let creditLimitDigits = existing?.creditLimit ? String(Math.round(existing.creditLimit)) : '';
+  let cutoffDayDigits = existing?.cutoffDay ? String(existing.cutoffDay) : '';
+  let dueDayDigits = existing?.paymentDueDay ? String(existing.paymentDueDay) : '';
 
   const sheet = openSheet({
     id: 'account-sheet',
@@ -84,6 +94,22 @@ function openAccountSheet(existing = null) {
           <label class="field-label" for="af-balance">${isCredit ? 'Deuda inicial (COP)' : 'Saldo inicial (COP)'}</label>
           ${balanceFieldHtml}
         </div>
+        ${isCredit ? `
+          <div class="field">
+            <label class="field-label" for="af-credit-limit">Cupo total (COP, opcional)</label>
+            <input id="af-credit-limit" type="text" inputmode="numeric" pattern="[0-9]*" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="Ej: 5.000.000" value="${escapeHtml(formatInputDigitsCOP(creditLimitDigits))}" />
+          </div>
+          <div class="field-row-2">
+            <div class="field">
+              <label class="field-label" for="af-cutoff-day">Día de corte (1-31)</label>
+              <input id="af-cutoff-day" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="2" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="Ej: 15" value="${escapeHtml(cutoffDayDigits)}" />
+            </div>
+            <div class="field">
+              <label class="field-label" for="af-due-day">Día de pago (1-31)</label>
+              <input id="af-due-day" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="2" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="Ej: 5" value="${escapeHtml(dueDayDigits)}" />
+            </div>
+          </div>
+        ` : ''}
         <div class="field">
           <span class="field-label">Color</span>
           <div class="swatch-row">
@@ -123,6 +149,30 @@ function openAccountSheet(existing = null) {
       maxDigits: 12,
       onChange: (digits) => { balDigits = digits; },
     });
+    const limInput = sheet.bodyEl.querySelector('#af-credit-limit');
+    if (limInput) {
+      bindNumericInput(limInput, {
+        mode: 'cop',
+        maxDigits: 12,
+        onChange: (digits) => { creditLimitDigits = digits; },
+      });
+    }
+    const cutoffInput = sheet.bodyEl.querySelector('#af-cutoff-day');
+    if (cutoffInput) {
+      bindNumericInput(cutoffInput, {
+        mode: 'int',
+        maxDigits: 2,
+        onChange: (digits) => { cutoffDayDigits = digits; },
+      });
+    }
+    const dueInput = sheet.bodyEl.querySelector('#af-due-day');
+    if (dueInput) {
+      bindNumericInput(dueInput, {
+        mode: 'int',
+        maxDigits: 2,
+        onChange: (digits) => { dueDayDigits = digits; },
+      });
+    }
 
     const signBtn = sheet.bodyEl.querySelector('#af-balance-sign');
     const balWrap = sheet.bodyEl.querySelector('#af-balance-wrap');
@@ -191,13 +241,56 @@ function openAccountSheet(existing = null) {
         return;
       }
 
+      let creditLimit = null;
+      let cutoffDay = null;
+      let paymentDueDay = null;
+      if (selectedKind === 'credit') {
+        if (creditLimitDigits) {
+          const parsedLim = parseCOPInput(creditLimitDigits);
+          if (Number.isNaN(parsedLim) || parsedLim <= 0) {
+            errEl.textContent = 'Ingresa un cupo entero válido mayor a $0.';
+            errEl.hidden = false;
+            return;
+          }
+          creditLimit = parsedLim;
+        }
+        if (cutoffDayDigits) {
+          const cd = Number(cutoffDayDigits);
+          if (!Number.isInteger(cd) || cd < 1 || cd > 31) {
+            errEl.textContent = 'El día de corte debe estar entre 1 y 31.';
+            errEl.hidden = false;
+            return;
+          }
+          cutoffDay = cd;
+        }
+        if (dueDayDigits) {
+          const dd = Number(dueDayDigits);
+          if (!Number.isInteger(dd) || dd < 1 || dd > 31) {
+            errEl.textContent = 'El día de pago debe estar entre 1 y 31.';
+            errEl.hidden = false;
+            return;
+          }
+          paymentDueDay = dd;
+        }
+      }
+
       const ledgerInitial = selectedKind === 'credit'
         ? -Math.abs(parsedMag)
         : (balSign < 0 && parsedMag > 0 ? -parsedMag : parsedMag);
 
+      const payload = {
+        name: nameVal,
+        kind: selectedKind,
+        color: selectedColor,
+        icon: selectedIcon,
+        initialBalance: ledgerInitial,
+        creditLimit,
+        cutoffDay,
+        paymentDueDay,
+      };
       const res = isEditing
-        ? await updateAccount(existing.id, { name: nameVal, kind: selectedKind, color: selectedColor, icon: selectedIcon, initialBalance: ledgerInitial })
-        : await createAccount({ name: nameVal, kind: selectedKind, color: selectedColor, icon: selectedIcon, initialBalance: ledgerInitial });
+        ? await updateAccount(existing.id, payload)
+        : await createAccount(payload);
 
       if (res.status === 'saved') {
         sheet.close({ silent: true });
@@ -210,6 +303,105 @@ function openAccountSheet(existing = null) {
   };
 
   renderForm();
+}
+
+
+function openPinSetupSheet(state) {
+  const hasPin = Boolean(state.settings.pinEnabled && state.settings.pinHash && state.settings.pinSalt);
+  const supported = isPinSupported();
+  const sheet = openSheet({
+    id: 'pin-sheet',
+    title: hasPin ? 'Gestionar PIN local' : 'Activar PIN local',
+    subtitle: 'Bloqueo visual solo en este dispositivo (sin servidor)',
+    content: !supported ? `
+      <div class="card">
+        <p class="item-card-sub">Este navegador no soporta cifrado local (Web Crypto API) para guardar el PIN de forma segura.</p>
+      </div>
+    ` : `
+      <form id="pin-setup-form" class="form-stack" novalidate>
+        ${hasPin ? `
+          <div class="field">
+            <label class="field-label" for="pin-current">PIN actual</label>
+            <input id="pin-current" class="pin-input" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="6" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="••••" />
+          </div>
+        ` : ''}
+        <div class="field">
+          <label class="field-label" for="pin-new">${hasPin ? 'Nuevo PIN (4 a 6 dígitos)' : 'PIN (4 a 6 dígitos)'}</label>
+          <input id="pin-new" class="pin-input" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="6" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="••••" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="pin-confirm">Confirmar PIN</label>
+          <input id="pin-confirm" class="pin-input" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="6" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="••••" />
+        </div>
+        <p class="field-error" id="pin-setup-error" hidden></p>
+        <button type="submit" class="btn btn-primary btn-block mt-2" id="pin-save-btn">
+          ${hasPin ? 'Cambiar PIN' : 'Activar PIN'}
+        </button>
+        ${hasPin ? `
+          <button type="button" class="btn btn-danger-soft btn-block" id="pin-disable-btn">
+            Desactivar PIN
+          </button>
+        ` : ''}
+      </form>
+    `,
+  });
+
+  if (!supported) return;
+
+  const curEl = sheet.bodyEl.querySelector('#pin-current');
+  const newEl = sheet.bodyEl.querySelector('#pin-new');
+  const confEl = sheet.bodyEl.querySelector('#pin-confirm');
+  const errEl = sheet.bodyEl.querySelector('#pin-setup-error');
+
+  if (curEl) bindNumericInput(curEl, { mode: 'int', maxDigits: 6 });
+  bindNumericInput(newEl, { mode: 'int', maxDigits: 6 });
+  bindNumericInput(confEl, { mode: 'int', maxDigits: 6 });
+
+  sheet.bodyEl.querySelector('#pin-setup-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    errEl.hidden = true;
+    if (hasPin) {
+      const okCur = await verifyPin(curEl.value, state.settings.pinSalt, state.settings.pinHash);
+      if (!okCur) {
+        errEl.textContent = 'El PIN actual no coincide.';
+        errEl.hidden = false;
+        return;
+      }
+    }
+    const nextPin = newEl.value.trim();
+    if (!isValidPinFormat(nextPin)) {
+      errEl.textContent = 'El PIN debe tener entre 4 y 6 dígitos.';
+      errEl.hidden = false;
+      return;
+    }
+    if (nextPin !== confEl.value.trim()) {
+      errEl.textContent = 'Los PIN no coinciden.';
+      errEl.hidden = false;
+      return;
+    }
+    try {
+      const creds = await createPinCredentials(nextPin);
+      await updateSettings({ pinEnabled: true, pinHash: creds.pinHash, pinSalt: creds.pinSalt });
+      sheet.close({ silent: true });
+      showToast(hasPin ? 'PIN actualizado' : 'PIN local activado', { type: 'success' });
+    } catch (err) {
+      errEl.textContent = err?.message || 'No se pudo guardar el PIN.';
+      errEl.hidden = false;
+    }
+  });
+
+  sheet.bodyEl.querySelector('#pin-disable-btn')?.addEventListener('click', async () => {
+    errEl.hidden = true;
+    const okCur = await verifyPin(curEl.value, state.settings.pinSalt, state.settings.pinHash);
+    if (!okCur) {
+      errEl.textContent = 'Ingresa tu PIN actual para poder desactivarlo.';
+      errEl.hidden = false;
+      return;
+    }
+    await updateSettings({ pinEnabled: false, pinHash: null, pinSalt: null });
+    sheet.close({ silent: true });
+    showToast('PIN local desactivado');
+  });
 }
 
 export function openCategorySheet(type, existing = null, { stack = false, onSaved = null } = {}) {
@@ -366,9 +558,16 @@ export function renderSettings(container, state) {
   const accountRows = state.accounts.map((acc) => {
     const isCredit = acc.kind === 'credit';
     const rawInit = Math.round(Number(acc.initialBalance) || 0);
-    const subLabel = isCredit
-      ? `Deuda inicial: ${formatCOP(Math.max(0, -rawInit), { masked })}`
-      : `Saldo inicial: ${formatCOP(rawInit, { masked })}`;
+    const metaParts = [];
+    if (isCredit) {
+      metaParts.push(`Deuda inicial: ${formatCOP(Math.max(0, -rawInit), { masked })}`);
+      if (acc.creditLimit) metaParts.push(`Cupo: ${formatCOP(acc.creditLimit, { masked })}`);
+      if (acc.cutoffDay) metaParts.push(`Corte día ${acc.cutoffDay}`);
+      if (acc.paymentDueDay) metaParts.push(`Pago día ${acc.paymentDueDay}`);
+    } else {
+      metaParts.push(`Saldo inicial: ${formatCOP(rawInit, { masked })}`);
+    }
+    const subLabel = metaParts.join(' · ');
     return `
       <button type="button" class="settings-row settings-row-btn ${acc.hidden ? 'is-hidden-item' : ''}" data-edit-acc="${escapeHtml(acc.id)}">
         <span class="tx-icon" style="width:34px;height:34px;border-radius:11px;background:${escapeHtml(acc.color)}1C;color:${escapeHtml(acc.color)}">
@@ -434,6 +633,26 @@ export function renderSettings(container, state) {
             <span class="switch-slider"></span>
           </label>
         </div>
+
+        <div class="settings-row" style="padding:4px 0;min-height:44px;border-top:1px solid var(--border);">
+          <div class="settings-row-info">
+            <div class="settings-row-title" style="font-size:15px;">Ocultar montos al salir</div>
+            <div class="settings-row-sub">Activa privacidad al cambiar de app o bloquear</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="set-auto-privacy" ${state.settings.autoPrivacyOnHide ? 'checked' : ''} />
+            <span class="switch-slider"></span>
+          </label>
+        </div>
+
+        <button type="button" class="settings-row settings-row-btn" id="btn-manage-pin" style="padding:8px 0;min-height:44px;border-top:1px solid var(--border);">
+          <div class="settings-row-info">
+            <div class="settings-row-title" style="font-size:15px;">Bloqueo con PIN local</div>
+            <div class="settings-row-sub">Protección visual en este dispositivo · Sin servidor</div>
+          </div>
+          <span class="badge ${state.settings.pinEnabled && state.settings.pinHash ? 'badge-ok' : 'badge-muted'}">${state.settings.pinEnabled && state.settings.pinHash ? 'Activo' : 'Desactivado'}</span>
+          ${icon('chevron-right', { size: 17 })}
+        </button>
 
         <div class="field">
           <label class="field-label" for="set-default-acc">Cuenta predeterminada</label>
@@ -570,6 +789,14 @@ export function renderSettings(container, state) {
     updateSettings({ privacyMode: e.target.checked });
   });
 
+  container.querySelector('#set-auto-privacy')?.addEventListener('change', (e) => {
+    updateSettings({ autoPrivacyOnHide: e.target.checked });
+  });
+
+  container.querySelector('#btn-manage-pin')?.addEventListener('click', () => {
+    openPinSetupSheet(getState());
+  });
+
   container.querySelector('#set-default-acc')?.addEventListener('change', (e) => {
     updateSettings({ defaultAccountId: e.target.value, lastUsedAccountId: e.target.value });
     showToast('Cuenta predeterminada actualizada');
@@ -643,14 +870,20 @@ export function renderSettings(container, state) {
 
   // JSON Export
   container.querySelector('#btn-export-json')?.addEventListener('click', async () => {
-    const payload = await performBackupExport();
+    const payload = await performBackupExport({ commitTimestamp: false });
     const today = getTodayColombia();
-    downloadTextFile(
+    const res = await saveOrShareTextFile(
       `mis-finanzas-respaldo-${today}.json`,
       JSON.stringify(payload, null, 2),
-      'application/json;charset=utf-8'
+      'application/json;charset=utf-8',
+      { title: `Respaldo Mis Finanzas (${today})` }
     );
-    showToast('Respaldo JSON exportado', { type: 'success' });
+    if (res.cancelled) {
+      showToast('Exportación cancelada');
+      return;
+    }
+    await confirmBackupExported(payload.exportedAt);
+    showToast(res.shared ? 'Respaldo compartido correctamente' : 'Respaldo JSON exportado', { type: 'success' });
   });
 
   // JSON Import
@@ -676,16 +909,21 @@ export function renderSettings(container, state) {
   });
 
   // CSV Export
-  container.querySelector('#btn-export-csv')?.addEventListener('click', () => {
+  container.querySelector('#btn-export-csv')?.addEventListener('click', async () => {
     const { accountsMap, categoriesMap: cMap } = getMaps();
     const csv = exportTransactionsToCSV(state.transactions, { categoriesMap: cMap, accountsMap });
     const today = getTodayColombia();
-    downloadTextFile(
+    const res = await saveOrShareTextFile(
       `mis-finanzas-movimientos-${today}.csv`,
       csv,
-      'text/csv;charset=utf-8'
+      'text/csv;charset=utf-8',
+      { title: `Movimientos Mis Finanzas (${today})` }
     );
-    showToast('Archivo CSV exportado', { type: 'success' });
+    if (res.cancelled) {
+      showToast('Exportación cancelada');
+      return;
+    }
+    showToast(res.shared ? 'Archivo CSV compartido' : 'Archivo CSV exportado', { type: 'success' });
   });
 
   // CSV Import
@@ -696,15 +934,26 @@ export function renderSettings(container, state) {
     if (!file) return;
     try {
       const text = await readFileAsText(file);
-      const res = parseTransactionsFromCSV(text, { categories: state.categories, accounts: state.accounts });
+      const res = parseTransactionsFromCSV(text, {
+        categories: state.categories,
+        accounts: state.accounts,
+        existingTransactions: state.transactions,
+      });
       if (res.transactions.length === 0) {
-        showToast(res.errors[0] || 'No se encontraron movimientos válidos en el CSV', { type: 'error', duration: 5000 });
+        const msg = res.skippedDuplicates > 0 && res.errors.length === 0
+          ? `Todos los movimientos (${res.skippedDuplicates}) ya estaban registrados.`
+          : (res.errors[0] || 'No se encontraron movimientos válidos en el CSV');
+        showToast(msg, { type: res.errors.length > 0 ? 'error' : 'info', duration: 5000 });
         return;
       }
+      const notes = [];
+      if (res.errors.length > 0) notes.push(`${res.errors.length} fila(s) con error omitidas`);
+      if (res.skippedDuplicates > 0) notes.push(`${res.skippedDuplicates} duplicado(s) omitidos`);
+      if (res.warnings.length > 0) notes.push(`${res.warnings.length} aviso(s) de cuenta no reconocida`);
       const ok = await confirmDialog({
         title: `¿Importar ${res.transactions.length} movimiento(s)?`,
-        message: res.errors.length > 0
-          ? `Se detectaron ${res.errors.length} fila(s) con error que se omitirán.`
+        message: notes.length > 0
+          ? `${notes.join(' · ')}. ¿Deseas continuar?`
           : 'Los movimientos se agregarán a tu historial actual.',
         confirmLabel: 'Importar CSV',
       });

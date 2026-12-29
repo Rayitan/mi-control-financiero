@@ -1,6 +1,6 @@
 export const DB_NAME = 'mis_finanzas_db';
-export const SCHEMA_VERSION = 2;
-export const APP_VERSION = '1.2.1';
+export const SCHEMA_VERSION = 3;
+export const APP_VERSION = '1.3.0';
 export const APP_NAME = 'Mis Finanzas';
 export const TRANSFER_CATEGORY_ID = 'transferencia';
 export const MAX_AMOUNT_COP = 999_999_999_999;
@@ -65,6 +65,9 @@ export const DEFAULT_ACCOUNTS = Object.freeze([
     color: '#D97706',
     icon: 'credit-card',
     initialBalance: 0,
+    creditLimit: null,
+    cutoffDay: null,
+    paymentDueDay: null,
     order: 5,
     hidden: false,
   },
@@ -75,6 +78,9 @@ export const DEFAULT_ACCOUNTS = Object.freeze([
     color: '#9333EA',
     icon: 'credit-card',
     initialBalance: 0,
+    creditLimit: null,
+    cutoffDay: null,
+    paymentDueDay: null,
     order: 6,
     hidden: false,
   },
@@ -144,6 +150,10 @@ export const DEFAULT_SETTINGS = Object.freeze({
   id: 'app_settings',
   theme: 'system', // 'system' | 'light' | 'dark'
   privacyMode: false,
+  autoPrivacyOnHide: false,
+  pinEnabled: false,
+  pinHash: null,
+  pinSalt: null,
   defaultAccountId: 'efectivo',
   lastUsedAccountId: 'efectivo',
   lastUsedExpenseCategoryId: 'alimentacion',
@@ -153,7 +163,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
   backupReminderSnoozedUntil: null,
   firstUsedAt: null,
   daviplataMigrated: true,
-  schemaMigratedVersion: 2,
+  schemaMigratedVersion: 3,
 });
 
 export const BACKUP_REMINDER_MIN_TX = 5;

@@ -202,16 +202,107 @@ def run_v1_to_v2_migration_test(browser, base_url: str, port: int):
         db.close();
         return out;
     }""")
-    assert db_check["version"] == 2, f"Expected DB version 2, got {db_check['version']}"
+    assert db_check["version"] == 3, f"Expected DB version 3, got {db_check['version']}"
     assert db_check["hasToAccountIdx"], "Missing toAccountId index on transactions"
     assert db_check["txCount"] == 2
     assert db_check["budgetsCount"] == 1
     assert db_check["goalsCount"] == 1
     assert db_check["rulesCount"] == 1
-    assert db_check["settings"]["schemaMigratedVersion"] == 2
+    assert db_check["settings"]["schemaMigratedVersion"] == 3
+    assert db_check["settings"]["pinEnabled"] is False
     assert len(db_check["accounts"]) == 7  # 4 legacy (incl Daviplata) + 3 new (Nu cuenta, TC Bancolombia, TC Nu)
     assert not errors, f"Migration errors: {errors}"
-    print("   Migration v1 -> v2 PASSED (7 accounts preserved/added, $1.600.000 intact, 0 errors)")
+    print("   Migration v1 -> v3 PASSED (7 accounts preserved/added, $1.600.000 intact, 0 errors)")
+    context.close()
+
+
+
+def run_v2_to_v3_migration_test(browser, base_url: str, port: int):
+    print("0b. Testing real IndexedDB v2 -> v3 zero-data-loss migration")
+    context = browser.new_context(
+        viewport={"width": 390, "height": 844},
+        device_scale_factor=2,
+        is_mobile=True,
+        has_touch=True,
+        timezone_id="America/Bogota",
+        locale="es-CO",
+    )
+    page = context.new_page()
+    errors = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    page.on("console", lambda m: errors.append(m.text) if m.type == "error" else None)
+
+    page.goto(f"http://127.0.0.1:{port}{SUBPATH}/manifest.webmanifest", wait_until="domcontentloaded")
+    page.evaluate("""async () => {
+        await new Promise((resolve) => {
+            const del = indexedDB.deleteDatabase('mis_finanzas_db');
+            del.onsuccess = del.onerror = del.onblocked = () => resolve();
+        });
+        await new Promise((resolve, reject) => {
+            const req = indexedDB.open('mis_finanzas_db', 2);
+            req.onupgradeneeded = (e) => {
+                const db = e.target.result;
+                const txStore = db.createObjectStore('transactions', { keyPath: 'id' });
+                txStore.createIndex('date', 'date', { unique: false });
+                txStore.createIndex('type', 'type', { unique: false });
+                txStore.createIndex('categoryId', 'categoryId', { unique: false });
+                txStore.createIndex('accountId', 'accountId', { unique: false });
+                txStore.createIndex('toAccountId', 'toAccountId', { unique: false });
+                db.createObjectStore('accounts', { keyPath: 'id' });
+                db.createObjectStore('categories', { keyPath: 'id' });
+                db.createObjectStore('budgets', { keyPath: 'categoryId' });
+                db.createObjectStore('goals', { keyPath: 'id' });
+                db.createObjectStore('recurring', { keyPath: 'id' });
+                db.createObjectStore('learnedRules', { keyPath: 'id' });
+                db.createObjectStore('settings', { keyPath: 'id' });
+            };
+            req.onsuccess = () => {
+                const db = req.result;
+                const tx = db.transaction(['accounts', 'categories', 'recurring', 'settings'], 'readwrite');
+                tx.objectStore('accounts').put({ id: 'nequi', name: 'Nequi', kind: 'asset', color: '#C02673', icon: 'smartphone', initialBalance: 300000, order: 1, hidden: false });
+                tx.objectStore('accounts').put({ id: 'tc_nu', name: 'Tarjeta Nu', kind: 'credit', color: '#820AD1', icon: 'credit-card', initialBalance: -80000, order: 2, hidden: false });
+                tx.objectStore('categories').put({ id: 'servicios', name: 'Servicios', type: 'expense', color: '#0284C7', icon: 'zap', order: 1, hidden: false });
+                tx.objectStore('recurring').put({ id: 'rec_net', name: 'Internet', amount: 90000, frequency: 'mensual', dueDay: 28, notifyDaysBefore: 5, categoryId: 'servicios', accountId: 'nequi', active: true, paidPeriods: [] });
+                tx.objectStore('settings').put({ id: 'app_settings', theme: 'system', privacyMode: false, defaultAccountId: 'nequi', schemaMigratedVersion: 2 });
+                tx.oncomplete = () => { db.close(); resolve(); };
+                tx.onerror = () => reject(tx.error);
+            };
+            req.onerror = () => reject(req.error);
+        });
+    }""")
+
+    page.goto(base_url, wait_until="networkidle")
+    page.wait_for_selector("#dash-total-balance")
+    assert page.locator("#dash-total-balance").inner_text() == "$300.000"
+    assert page.locator("#dash-total-credit-debt").inner_text() == "$80.000"
+    assert page.locator("#dash-net-worth").inner_text() == "Patrimonio neto: $220.000"
+
+    db_check = page.evaluate("""async () => {
+        const db = await new Promise((resolve, reject) => {
+            const req = indexedDB.open('mis_finanzas_db');
+            req.onsuccess = () => resolve(req.result);
+            req.onerror = () => reject(req.error);
+        });
+        const tx = db.transaction(['accounts', 'recurring', 'settings'], 'readonly');
+        const getAll = (s) => new Promise((res) => { const r = tx.objectStore(s).getAll(); r.onsuccess = () => res(r.result); });
+        const out = {
+            version: db.version,
+            accounts: await getAll('accounts'),
+            recurring: await getAll('recurring'),
+            settings: (await getAll('settings'))[0],
+        };
+        db.close();
+        return out;
+    }""")
+    assert db_check["version"] == 3
+    assert db_check["settings"]["schemaMigratedVersion"] == 3
+    assert db_check["settings"]["pinEnabled"] is False
+    tc = next(a for a in db_check["accounts"] if a["id"] == "tc_nu")
+    assert "creditLimit" in tc and tc["creditLimit"] is None
+    rec = next(r for r in db_check["recurring"] if r["id"] == "rec_net")
+    assert rec["kind"] == "expense"
+    assert not errors, f"v2->v3 errors: {errors}"
+    print("   Migration v2 -> v3 PASSED (credit metadata & recurring kind normalized, 0 errors)")
     context.close()
 
 
@@ -230,8 +321,9 @@ def main():
         with sync_playwright() as p:
             browser = p.chromium.launch()
 
-            # Step 0: Migration test in isolated context
+            # Step 0: Migration tests in isolated contexts
             run_v1_to_v2_migration_test(browser, base_url, port)
+            run_v2_to_v3_migration_test(browser, base_url, port)
 
             # Main fresh iPhone context
             context = browser.new_context(
@@ -424,6 +516,12 @@ def main():
             page.locator('[data-acc-kind="credit"]').click()
             page.fill("#af-name", "Tarjeta Rappi")
             page.fill("#af-balance", "50000")
+            assert_strict_numeric_field(page, "#af-credit-limit", mode="cop", max_digits=12)
+            assert_strict_numeric_field(page, "#af-cutoff-day", mode="int", max_digits=2)
+            assert_strict_numeric_field(page, "#af-due-day", mode="int", max_digits=2)
+            page.fill("#af-credit-limit", "200000")
+            page.fill("#af-cutoff-day", "15")
+            page.fill("#af-due-day", "5")
             page.locator("#af-save-btn").click()
             page.wait_for_selector("#account-sheet", state="detached", timeout=4000)
             assert "Tarjeta Rappi" in page.locator("#settings-accounts-list").inner_text()
@@ -436,9 +534,14 @@ def main():
             page.wait_for_selector("#dash-total-credit-debt")
             assert page.locator("#dash-total-credit-debt").inner_text() == "$210.000"  # 120k + 40k + 50k
             assert page.locator("#dash-total-balance").inner_text() == "$298.500"     # 300k - 1.5k
+            assert page.locator("#dash-net-worth").inner_text() == "Patrimonio neto: $88.500"
+            assert page.locator("#dash-pace-card").is_visible()
+            rappi_row = page.locator('[data-credit-card-row="tc_rappi"], [data-credit-card-row]:has-text("Tarjeta Rappi")').first
+            rappi_text = rappi_row.inner_text()
+            assert "Uso 25%" in rappi_text and "Corte día 15" in rappi_text and "Pago día 5" in rappi_text, f"Missing credit meta: {rappi_text}"
 
-            # 6. Live SW update banner (v4 -> v99-test) preserving BOTH cash and debt
-            print("6. Testing live SW update (v4 -> v99-test) preserving cash & card debt")
+            # 6. Live SW update banner (v5 -> v99-test) preserving BOTH cash and debt
+            print("6. Testing live SW update (v5 -> v99-test) preserving cash & card debt")
             bal_before = page.locator("#dash-total-balance").inner_text()
             debt_before = page.locator("#dash-total-credit-debt").inner_text()
             SW_OVERRIDE["version"] = "v99-test"
@@ -467,9 +570,10 @@ def main():
 
             browser.close()
 
-            # 8. WebKit iPhone checks (375x667 & 390x844)
+            # 8. WebKit iPhone checks (375x667 & 390x844) + Wave B dark/a11y/desktop
             webkit_browser = p.webkit.launch()
             run_webkit_iphone_checks(webkit_browser, base_url)
+            run_wave_b_feature_checks(webkit_browser, base_url)
             webkit_browser.close()
     finally:
         SW_OVERRIDE["version"] = None
@@ -479,7 +583,7 @@ def main():
     assert not page_errors, f"Page errors found: {page_errors}"
     assert not external_requests, f"External requests leaked: {external_requests}"
     assert not failed_requests, f"Failed requests found: {failed_requests}"
-    print("\nALL v1.2.1 CHROMIUM + WEBKIT iPHONE E2E CHECKS PASSED")
+    print("\nALL v1.3.0 CHROMIUM + WEBKIT iPHONE + DESKTOP E2E CHECKS PASSED")
 
 
 def assert_webkit_geometry(page, label: str):
@@ -703,7 +807,35 @@ def run_webkit_iphone_checks(webkit_browser, base_url: str):
         assert page.locator('[data-draft-field="amount"][data-idx="0"]').input_value() == "250.000"
         assert_strict_numeric_field(page, '[data-draft-field="amount"][data-idx="0"]', mode="cop", max_digits=12)
         assert_webkit_geometry(page, f"quick-add-voice-{label}")
-        page.locator("#quick-add-sheet .sheet-close-btn").click()
+
+        # 1..499 resolves directly to thousands
+        page.fill("#voice-text-input", "gasté 499 en pan con efectivo")
+        page.locator("#voice-parse-btn").click()
+        assert page.locator('[data-draft-field="amount"][data-idx="0"]').input_value() == "499.000"
+        assert page.locator('[data-amount-prompt="0"]').count() == 0
+
+        # Bill day-of-month "del 15" is a date, NOT an amount
+        page.fill("#voice-text-input", "pagué el recibo del agua del 15 con Bancolombia")
+        page.locator("#voice-parse-btn").click()
+        page.wait_for_selector('[data-amount-prompt="0"]')
+        assert page.locator('[data-draft-field="amount"][data-idx="0"]').input_value() == ""
+        assert page.locator('[data-draft-field="date"][data-idx="0"]').input_value().endswith("-15")
+        page.locator("#voice-confirm-save-btn").click()
+        page.wait_for_selector("#voice-save-error:not([hidden])")
+
+        # 500..999 without mil/lucas asks with buttons ($900 / $900.000) and blocks saving until picked
+        page.fill("#voice-text-input", "gasté 900 en pan con efectivo")
+        page.locator("#voice-parse-btn").click()
+        page.wait_for_selector('[data-amount-prompt="0"][data-amount-prompt-reason="ambiguous_amount"]')
+        prompt_900 = page.locator('[data-amount-prompt="0"]').inner_text()
+        assert "$900" in prompt_900 and "$900.000" in prompt_900
+        page.locator("#voice-confirm-save-btn").click()
+        page.wait_for_selector("#voice-save-error:not([hidden])")
+        assert_webkit_geometry(page, f"quick-add-voice-ambiguous-amt-{label}")
+        page.locator('[data-amount-prompt="0"] [data-pick-draft-amount="900000"]').click()
+        page.wait_for_selector('[data-amount-prompt="0"]', state="detached")
+        assert page.locator('[data-draft-field="amount"][data-idx="0"]').input_value() == "900.000"
+        page.locator("#voice-confirm-save-btn").click()
         page.wait_for_selector("#quick-add-sheet", state="detached")
 
         # 8c. Historial custom empty & filled date pickers
@@ -782,11 +914,11 @@ def run_webkit_iphone_checks(webkit_browser, base_url: str):
         page.locator("#af-save-btn").click()
         page.wait_for_selector("#account-sheet", state="detached")
 
-        # Verify negative asset balance (-$20.000) & full card names on Dashboard
+        # Verify balance (-$900.000 saved voice tx - $20.000 Sobregiro = -$920.000) & full card names on Dashboard
         page.locator("#nav-inicio").click()
         page.wait_for_selector("#dash-total-balance")
-        assert page.locator("#dash-total-balance").inner_text() == "-$20.000", (
-            f"Expected -$20.000 after +/- balance, got {page.locator('#dash-total-balance').inner_text()}"
+        assert page.locator("#dash-total-balance").inner_text() == "-$920.000", (
+            f"Expected -$920.000 after voice expense + +/- balance, got {page.locator('#dash-total-balance').inner_text()}"
         )
         assert_webkit_geometry(page, f"dashboard-final-{label}")
         trunc = page.evaluate("""() => {
@@ -805,6 +937,225 @@ def run_webkit_iphone_checks(webkit_browser, base_url: str):
         assert not wk_errors, f"WebKit errors ({label}): {wk_errors}"
         print(f"   WebKit {label} PASSED")
         context.close()
+
+
+
+def run_wave_b_feature_checks(webkit_browser, base_url: str):
+    print("9. Running Wave B checks (dark mode contrast, focus trap, recurring undo, goal transfer, history sort/pagination, desktop 1280x800)")
+    # 9a. Dark system mode + contrast + focus trap + Escape dialog + recurring variable pay/undo + goal transfer
+    dark_ctx = webkit_browser.new_context(
+        viewport={"width": 390, "height": 844},
+        device_scale_factor=2,
+        is_mobile=True,
+        has_touch=True,
+        color_scheme="dark",
+        timezone_id="America/Bogota",
+        locale="es-CO",
+    )
+    page = dark_ctx.new_page()
+    page.set_default_timeout(7000)
+    errors = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    page.on("console", lambda m: errors.append(m.text) if m.type == "error" else None)
+
+    page.goto(base_url, wait_until="networkidle")
+    page.wait_for_selector("#dash-total-balance")
+    resolved = page.evaluate("() => document.documentElement.getAttribute('data-resolved-theme')")
+    assert resolved == "dark", f"Expected data-resolved-theme=dark, got {resolved}"
+
+    # Seed sample card with creditLimit + dueDay + debt so dark screenshot shows Patrimonio neto, credit bar & Pace card
+    page.locator("#nav-ajustes").click()
+    page.locator('[data-edit-acc="tc_nu"]').click()
+    page.wait_for_selector("#af-credit-limit")
+    page.fill("#af-balance", "350000")
+    page.fill("#af-credit-limit", "1000000")
+    page.fill("#af-cutoff-day", "15")
+    page.fill("#af-due-day", "29")
+    page.locator("#af-save-btn").click()
+    page.wait_for_selector("#account-sheet", state="detached")
+
+    # Recurring variable payment + Undo
+    page.locator("#nav-presupuesto").click()
+    page.locator('[data-budget-sec="pagos"]').click()
+    page.locator("#btn-add-rec").click()
+    page.wait_for_selector("#rf-name")
+    page.fill("#rf-name", "Internet Hogar")
+    page.fill("#rf-amount", "90000")
+    page.fill("#rf-day", "27")
+    page.fill("#rf-notify", "5")
+    page.locator("#recurring-form button[type='submit']").click()
+    page.wait_for_selector("#recurring-form", state="detached")
+    page.locator("[data-pay-rec]").first.click()
+    page.wait_for_selector("#pr-amount")
+    assert_strict_numeric_field(page, "#pr-amount", mode="cop", max_digits=12)
+    page.fill("#pr-amount", "95000")
+    page.locator("#pr-confirm-btn").click()
+    page.wait_for_selector("#pay-rec-form", state="detached")
+    page.wait_for_selector(".toast-action")
+    assert "Pagado" in page.locator("[data-rec-id]").first.inner_text()
+    page.locator(".toast-action").click()
+    page.wait_for_selector("[data-pay-rec]")
+    assert page.locator("[data-pay-rec]").count() == 1, "Deshacer must restore unpaid recurring item"
+
+    # Goal transfer mode excludes credit cards and doesn't inflate expenses
+    page.locator('[data-budget-sec="metas"]').click()
+    page.locator("#btn-add-goal").click()
+    page.fill("#gf-name", "Emergencias")
+    page.fill("#gf-target", "500000")
+    page.fill("#gf-saved", "0")
+    page.locator("#goal-form button[type='submit']").click()
+    page.wait_for_selector("#goal-form", state="detached")
+    page.locator("[data-contrib-goal]").first.click()
+    page.wait_for_selector("#contrib-form [data-cf-mode='transfer']", timeout=4000)
+    page.locator("#contrib-form [data-cf-mode='transfer']").click()
+    page.wait_for_selector("#cf-account")
+    page.wait_for_selector("#cf-to-account")
+    acc_texts = page.evaluate("""() => [...document.querySelectorAll('#cf-account option, #cf-to-account option')].map(o => o.textContent)""")
+    assert not any("Tarjeta" in t or "(TC)" in t for t in acc_texts), f"Credit cards must be excluded from goal transfer: {acc_texts}"
+    page.fill("#cf-amount", "50000")
+    page.locator("#contrib-form button[type='submit']").click()
+    page.wait_for_selector("#contrib-form", state="detached")
+
+    # confirmDialog closes cleanly on Escape
+    page.locator("[data-del-goal]").first.click()
+    page.wait_for_selector(".dialog-card")
+    page.keyboard.press("Escape")
+    page.wait_for_selector(".dialog-backdrop", state="detached")
+
+    # Verify transfer did NOT inflate monthly expenses & check dark Inicio
+    page.locator("#nav-inicio").click()
+    page.wait_for_selector("#dash-net-worth")
+    assert page.locator("#dash-month-expense").inner_text() == "$0", f"Goal transfer must not inflate expenses: {page.locator('#dash-month-expense').inner_text()}"
+    page.evaluate("() => { const tc = document.getElementById('toast-container'); if (tc) tc.innerHTML = ''; }")
+    page.wait_for_timeout(250)
+    assert_webkit_geometry(page, "dark-inicio-390")
+
+    # Contrast check on dark mode Inicio
+    contrast_bad = page.evaluate(r"""() => {
+      const parseRgb = (s) => {
+        const m = s.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/);
+        if (!m) return null;
+        return [Number(m[1]), Number(m[2]), Number(m[3]), m[4] === undefined ? 1 : Number(m[4])];
+      };
+      const lum = ([r, g, b]) => {
+        const f = (v) => { v /= 255; return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); };
+        return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
+      };
+      const ratio = (c1, c2) => { const a = lum(c1), b = lum(c2); return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05); };
+      const getBg = (el) => {
+        let cur = el;
+        while (cur) {
+          const rgb = parseRgb(getComputedStyle(cur).backgroundColor);
+          if (rgb && rgb[3] > 0.85) return rgb;
+          cur = cur.parentElement;
+        }
+        return [11, 15, 20, 1];
+      };
+      const issues = [];
+      for (const el of document.querySelectorAll('button, .alert-btn, .credit-card-pay-btn, .pace-label, .pace-value, .credit-limit-meta, .dash-filter-scope, .hero-net-worth')) {
+        const r = el.getBoundingClientRect();
+        if (r.width === 0 || r.height === 0 || el.closest('[hidden]')) continue;
+        const txt = (el.innerText || '').trim();
+        if (!txt) continue;
+        if (el.closest('.hero-card')) continue; // gradient background checked visually
+        const fg = parseRgb(getComputedStyle(el).color);
+        const bg = getBg(el);
+        if (fg && bg) {
+          const cr = ratio(fg, bg);
+          if (cr < 4.5) issues.push({ cls: el.className, txt: txt.slice(0, 30), cr: Number(cr.toFixed(2)) });
+        }
+      }
+      return issues;
+    }""")
+    assert not contrast_bad, f"Dark mode WCAG AA contrast issues: {contrast_bad}"
+    page.screenshot(path=str(ARTIFACT_SHOTS / "wave_b_dark_inicio.png"), full_page=True)
+
+    # Sheet focus trap & inert check
+    page.locator("#nav-add").click()
+    page.wait_for_selector("#quick-add-sheet")
+    page.wait_for_timeout(200)
+    assert page.evaluate("() => Boolean(document.querySelector('.app-shell').inert)"), ".app-shell must be inert while sheet is open"
+    assert page.evaluate("() => Boolean(document.activeElement && document.activeElement.closest('.sheet'))"), "Focus must enter .sheet"
+    for _ in range(18):
+        page.keyboard.press("Tab")
+    assert page.evaluate("() => Boolean(document.activeElement && document.activeElement.closest('.sheet'))"), "Tab escaped .sheet"
+    page.keyboard.press("Escape")
+    page.wait_for_selector("#quick-add-sheet", state="detached")
+
+    # History sort & export button + 65 tx pagination
+    page.evaluate("""async () => {
+        const db = await new Promise((res, rej) => { const r = indexedDB.open('mis_finanzas_db'); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+        const tx = db.transaction('transactions', 'readwrite');
+        const store = tx.objectStore('transactions');
+        for (let i = 1; i <= 65; i++) {
+            store.put({
+                id: 'pg_' + i,
+                type: 'expense',
+                amount: i * 1000,
+                categoryId: 'alimentacion',
+                accountId: 'nequi',
+                date: '2026-12-' + String((i % 25) + 1).padStart(2, '0'),
+                note: 'Compra #' + i,
+                createdAt: new Date(Date.now() - i * 60000).toISOString(),
+            });
+        }
+        await new Promise((res) => { tx.oncomplete = () => { db.close(); res(); }; });
+    }""")
+    page.reload(wait_until="networkidle")
+    page.locator("#nav-historial").click()
+    page.wait_for_selector("#hist-load-more")
+    assert page.locator(".tx-row").count() == 50, "History must paginate at 50 rows initially"
+    assert page.locator("#hist-export-csv").is_visible()
+    search_handle = page.evaluate_handle("() => document.querySelector('#hist-search')")
+    page.fill("#hist-search", "Compra #65")
+    page.wait_for_timeout(160)
+    assert page.evaluate("el => el === document.querySelector('#hist-search')", search_handle), "#hist-search must not be recreated"
+    assert page.locator(".tx-row").count() == 1
+    page.fill("#hist-search", "")
+    page.wait_for_timeout(160)
+    page.select_option("#hist-sort", "amount_desc")
+    page.wait_for_timeout(100)
+    first_row_txt = page.locator(".tx-row").first.inner_text()
+    assert "Compra #65" in first_row_txt, f"Expected highest amount first, got {first_row_txt}"
+    assert not errors, f"Dark/Wave B errors: {errors}"
+    dark_ctx.close()
+
+    # 9b. Desktop 1280x800 responsive 2-column check
+    desk_ctx = webkit_browser.new_context(
+        viewport={"width": 1280, "height": 800},
+        timezone_id="America/Bogota",
+        locale="es-CO",
+    )
+    dpage = desk_ctx.new_page()
+    dpage.set_default_timeout(7000)
+    dpage.goto(base_url, wait_until="networkidle")
+    dpage.wait_for_selector("#dash-total-balance")
+    dpage.locator("#dash-voice-btn").click()
+    dpage.fill("#voice-text-input", "me pagaron 3 millones a Bancolombia")
+    dpage.locator("#voice-parse-btn").click()
+    dpage.wait_for_selector("#voice-confirm-save-btn")
+    dpage.locator("#voice-confirm-save-btn").click()
+    dpage.wait_for_selector("#quick-add-sheet", state="detached")
+    dpage.locator("#dash-voice-btn").click()
+    dpage.fill("#voice-text-input", "compré mercado por 180 mil con la tarjeta Nu")
+    dpage.locator("#voice-parse-btn").click()
+    dpage.wait_for_selector("#voice-confirm-save-btn")
+    dpage.locator("#voice-confirm-save-btn").click()
+    dpage.wait_for_selector("#quick-add-sheet", state="detached")
+    dpage.evaluate("() => { const tc = document.getElementById('toast-container'); if (tc) tc.innerHTML = ''; }")
+    dpage.wait_for_timeout(250)
+    dinfo = dpage.evaluate("""() => ({
+        shellW: document.querySelector('.app-shell').getBoundingClientRect().width,
+        gridDisplay: getComputedStyle(document.querySelector('.dash-grid')).display,
+        sw: document.documentElement.scrollWidth,
+        iw: window.innerWidth,
+    })""")
+    assert dinfo["shellW"] >= 900, f"Desktop .app-shell too narrow: {dinfo}"
+    assert dinfo["gridDisplay"] == "grid", f"Expected .dash-grid display:grid at 1280px, got {dinfo}"
+    assert dinfo["sw"] <= dinfo["iw"], f"Desktop horizontal overflow: {dinfo}"
+    dpage.screenshot(path=str(ARTIFACT_SHOTS / "wave_b_desktop_inicio.png"), full_page=True)
+    desk_ctx.close()
+    print("   Wave B dark mode, a11y, recurring undo, goal transfer, history pagination/sort & desktop 1280x800 PASSED")
 
 
 if __name__ == "__main__":
