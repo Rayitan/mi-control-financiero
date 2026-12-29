@@ -6,13 +6,15 @@ import {
   setSwUpdateWaiting,
   subscribe,
   togglePrivacyMode,
+  updateSettings,
 } from './services/state.js';
+import { openPinLockOverlay } from './services/pin-lock.js';
 import { checkAndRequestStoragePersistence } from './services/storage-persistence.js';
 import { icon } from './ui/icons.js';
 import { openQuickAddSheet } from './ui/quick-add.js';
 import { renderBudget } from './ui/view-budget.js';
-import { renderDashboard } from './ui/view-dashboard.js';
-import { renderHistory } from './ui/view-history.js';
+import { renderDashboard, updateDashboardFilteredCharts } from './ui/view-dashboard.js';
+import { renderHistory, updateHistoryResults } from './ui/view-history.js';
 import { renderSettings } from './ui/view-settings.js';
 
 const TAB_TITLES = {
@@ -27,6 +29,7 @@ let reloadingForUpdate = false;
 let updateDismissed = false;
 let userClickedUpdate = false;
 let lastUpdateCheckAt = 0;
+let sessionLocked = false;
 
 function applyTheme(theme) {
   const safeTheme = theme === 'light' || theme === 'dark' ? theme : 'system';
@@ -35,8 +38,9 @@ function applyTheme(theme) {
   const prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
   const isDark = safeTheme === 'dark' || (safeTheme === 'system' && prefersDark);
   const metaTheme = document.getElementById('meta-theme-color');
+  document.documentElement.setAttribute('data-resolved-theme', isDark ? 'dark' : 'light');
   if (metaTheme) {
-    metaTheme.setAttribute('content', isDark ? '#0B0F14' : '#0D7C5F');
+    metaTheme.setAttribute('content', isDark ? '#0B0F14' : '#0B7055');
   }
 }
 
@@ -207,19 +211,83 @@ function registerServiceWorker() {
   }
 }
 
+function handleLaunchShortcut() {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const action = params.get('action');
+    if (action !== 'add' && action !== 'voice') return;
+    params.delete('action');
+    const cleanSearch = params.toString();
+    const cleanUrl = `${window.location.pathname}${cleanSearch ? `?${cleanSearch}` : ''}${window.location.hash}`;
+    window.history.replaceState(null, '', cleanUrl);
+    setTimeout(() => {
+      openQuickAddSheet({ mode: action === 'voice' ? 'voice' : 'manual' });
+    }, 60);
+  } catch {
+    // Ignore malformed query
+  }
+}
+
+function maybeShowPinLock(state) {
+  if (!state?.settings?.pinEnabled || !state?.settings?.pinHash || !state?.settings?.pinSalt) {
+    sessionLocked = false;
+    return;
+  }
+  if (!sessionLocked) return;
+  openPinLockOverlay({
+    expectedSalt: state.settings.pinSalt,
+    expectedHash: state.settings.pinHash,
+    onUnlock: () => { sessionLocked = false; },
+  });
+}
+
 async function boot() {
+  applyTheme(getState().settings.theme);
   populateNavIcons();
   bindNavigation();
   registerServiceWorker();
 
-  subscribe((state) => {
+  subscribe((state, reason) => {
+    if (reason === 'swUpdate') return;
+    const mainEl = document.getElementById('app-main');
+    if (reason === 'storagePersistence') {
+      if (state.activeTab === 'ajustes') renderActiveView(state);
+      return;
+    }
+    if (reason === 'dashboardFilters' && state.activeTab === 'inicio' && mainEl && updateDashboardFilteredCharts(mainEl, state)) {
+      return;
+    }
+    if (reason === 'filters' && state.activeTab === 'historial' && mainEl && updateHistoryResults(mainEl, state)) {
+      return;
+    }
     applyTheme(state.settings.theme);
     renderChrome(state);
     renderActiveView(state);
   });
 
+  document.addEventListener('visibilitychange', () => {
+    const s = getState();
+    if (!s.ready) return;
+    if (document.visibilityState === 'hidden') {
+      if (s.settings.autoPrivacyOnHide && !s.settings.privacyMode) {
+        updateSettings({ privacyMode: true }).catch(() => {});
+      }
+      if (s.settings.pinEnabled && s.settings.pinHash) {
+        sessionLocked = true;
+      }
+    } else if (document.visibilityState === 'visible') {
+      maybeShowPinLock(getState());
+    }
+  });
+
   try {
     await initializeAppState();
+    const initialState = getState();
+    if (initialState.settings.pinEnabled && initialState.settings.pinHash) {
+      sessionLocked = true;
+      maybeShowPinLock(initialState);
+    }
+    handleLaunchShortcut();
     const persistInfo = await checkAndRequestStoragePersistence();
     setStoragePersistence(persistInfo);
   } catch (err) {

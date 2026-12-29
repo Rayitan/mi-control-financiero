@@ -159,3 +159,71 @@ export function migrateDataToV2({ accounts = [], categories = [], settings = {} 
     settingsChanged: true,
   };
 }
+
+/**
+ * Pure, idempotent, zero-data-loss migration from v2 to v3 schema:
+ * - Adds optional creditLimit, cutoffDay, paymentDueDay (null) to credit card accounts.
+ * - Adds default kind: 'expense' to recurring items missing kind.
+ * - Adds autoPrivacyOnHide, pinEnabled, pinHash, pinSalt defaults to settings.
+ */
+export function migrateDataToV3({
+  accounts = [],
+  categories = [],
+  recurring = [],
+  settings = {},
+} = {}) {
+  const changedAccounts = [];
+  const changedRecurring = [];
+
+  const nextAccounts = accounts.map((acc) => {
+    if (acc.kind !== ACCOUNT_KINDS.CREDIT) return acc;
+    const needsLimit = acc.creditLimit === undefined;
+    const needsCutoff = acc.cutoffDay === undefined;
+    const needsDue = acc.paymentDueDay === undefined;
+    if (!needsLimit && !needsCutoff && !needsDue) return acc;
+    const updated = {
+      ...acc,
+      creditLimit: acc.creditLimit ?? null,
+      cutoffDay: acc.cutoffDay ?? null,
+      paymentDueDay: acc.paymentDueDay ?? null,
+    };
+    changedAccounts.push(updated);
+    return updated;
+  });
+
+  const nextRecurring = recurring.map((item) => {
+    if (item.kind === 'income' || item.kind === 'expense') return item;
+    const updated = { ...item, kind: 'expense' };
+    changedRecurring.push(updated);
+    return updated;
+  });
+
+  const currentVersion = Number(settings?.schemaMigratedVersion || 2);
+  const needsSettingsUpgrade = currentVersion < 3
+    || typeof settings?.autoPrivacyOnHide !== 'boolean'
+    || typeof settings?.pinEnabled !== 'boolean'
+    || settings?.pinHash === undefined
+    || settings?.pinSalt === undefined;
+
+  const nextSettings = needsSettingsUpgrade
+    ? {
+      ...DEFAULT_SETTINGS,
+      ...settings,
+      autoPrivacyOnHide: Boolean(settings?.autoPrivacyOnHide),
+      pinEnabled: Boolean(settings?.pinEnabled),
+      pinHash: settings?.pinHash || null,
+      pinSalt: settings?.pinSalt || null,
+      schemaMigratedVersion: 3,
+    }
+    : settings;
+
+  return {
+    accounts: nextAccounts,
+    categories,
+    recurring: nextRecurring,
+    settings: nextSettings,
+    changedAccounts,
+    changedRecurring,
+    settingsChanged: needsSettingsUpgrade,
+  };
+}

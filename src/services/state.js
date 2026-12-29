@@ -18,8 +18,10 @@ import {
   deleteLearnedRuleRecord,
   deleteRecurringRecord,
   deleteTransactionRecord,
+  buildBackupPayload,
   exportFullBackup,
   importFullBackup,
+  markBackupCompleted,
   importTransactionsMerge,
   initRepository,
   saveAccountRecord,
@@ -48,6 +50,41 @@ const listeners = new Set();
 const inFlightTokens = new Set();
 const completedTokens = new Set();
 const undoStack = new Map();
+const recurringUndoStack = new Map();
+const TAB_ID = createId('tab');
+const syncChannel = typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('mis-finanzas-sync') : null;
+let syncingFromRemote = false;
+
+if (syncChannel) {
+  syncChannel.addEventListener('message', async (event) => {
+    const msg = event?.data;
+    if (!msg || msg.type !== 'state-changed' || msg.tabId === TAB_ID) return;
+    if (syncingFromRemote) return;
+    syncingFromRemote = true;
+    try {
+      const data = await initRepository();
+      state = { ...state, ...data, ready: true };
+      notify('sync', { fromRemote: true });
+    } catch (err) {
+      console.warn('Multi-tab sync reload failed:', err);
+    } finally {
+      syncingFromRemote = false;
+    }
+  });
+}
+
+const PERSISTED_REASONS = new Set([
+  'transactions',
+  'accounts',
+  'categories',
+  'budgets',
+  'goals',
+  'recurring',
+  'learnedRules',
+  'settings',
+  'import',
+  'reset',
+]);
 
 let state = {
   ready: false,
@@ -62,6 +99,7 @@ let state = {
     datePreset: 'all',
     dateFrom: '',
     dateTo: '',
+    sortBy: 'date_desc',
   },
   dashboardFilters: {
     accountId: 'all', // 'all' | 'assets' | 'credit' | <accountId>
@@ -85,12 +123,19 @@ let state = {
   swUpdateWaiting: false,
 };
 
-function notify(reason = 'update') {
+function notify(reason = 'update', { fromRemote = false } = {}) {
   for (const listener of listeners) {
     try {
       listener(state, reason);
     } catch (err) {
       console.error('State listener error:', err);
+    }
+  }
+  if (!fromRemote && syncChannel && PERSISTED_REASONS.has(reason)) {
+    try {
+      syncChannel.postMessage({ type: 'state-changed', tabId: TAB_ID, reason });
+    } catch {
+      // Ignore closed channel
     }
   }
 }
@@ -169,6 +214,7 @@ export function updateHistoryFilters(patch, { replace = false } = {}) {
     datePreset: 'all',
     dateFrom: '',
     dateTo: '',
+    sortBy: 'date_desc',
   };
   state = {
     ...state,
@@ -220,7 +266,30 @@ export async function updateAccountInitialBalance(accountId, initialBalance) {
   return updated;
 }
 
-export async function createAccount({ name, kind = 'asset', color = '#0F8A5F', icon = 'wallet', initialBalance = 0 } = {}) {
+function normalizeCreditMeta(kind, { creditLimit = null, cutoffDay = null, paymentDueDay = null } = {}) {
+  if (kind !== 'credit') return { creditLimit: null, cutoffDay: null, paymentDueDay: null };
+  const parseOptInt = (v) => {
+    if (v === null || v === undefined || v === '') return null;
+    const n = Number(v);
+    return Number.isFinite(n) ? Math.round(n) : null;
+  };
+  return {
+    creditLimit: parseOptInt(creditLimit),
+    cutoffDay: parseOptInt(cutoffDay),
+    paymentDueDay: parseOptInt(paymentDueDay),
+  };
+}
+
+export async function createAccount({
+  name,
+  kind = 'asset',
+  color = '#0F8A5F',
+  icon = 'wallet',
+  initialBalance = 0,
+  creditLimit = null,
+  cutoffDay = null,
+  paymentDueDay = null,
+} = {}) {
   const safeKind = kind === 'credit' ? 'credit' : 'asset';
   const clean = {
     name: String(name || '').trim(),
@@ -228,6 +297,7 @@ export async function createAccount({ name, kind = 'asset', color = '#0F8A5F', i
     color: String(color || '#0F8A5F'),
     icon: String(icon || (safeKind === 'credit' ? 'credit-card' : 'wallet')),
     initialBalance: Math.round(Number(initialBalance ?? 0)),
+    ...normalizeCreditMeta(safeKind, { creditLimit, cutoffDay, paymentDueDay }),
   };
   const v = validateAccount(clean, state.accounts);
   if (!v.valid) return { status: 'invalid', errors: v.errors };
@@ -245,7 +315,16 @@ export async function createAccount({ name, kind = 'asset', color = '#0F8A5F', i
   return { status: 'saved', account: record };
 }
 
-export async function updateAccount(accountId, { name, kind, color, icon, initialBalance } = {}) {
+export async function updateAccount(accountId, {
+  name,
+  kind,
+  color,
+  icon,
+  initialBalance,
+  creditLimit,
+  cutoffDay,
+  paymentDueDay,
+} = {}) {
   const existing = state.accounts.find((a) => a.id === accountId);
   if (!existing) return { status: 'invalid', errors: ['Cuenta no encontrada.'] };
   const nextKind = kind !== undefined
@@ -257,6 +336,11 @@ export async function updateAccount(accountId, { name, kind, color, icon, initia
     color: color !== undefined ? String(color) : existing.color,
     icon: icon !== undefined ? String(icon) : existing.icon,
     initialBalance: initialBalance !== undefined ? Math.round(Number(initialBalance)) : (existing.initialBalance || 0),
+    ...normalizeCreditMeta(nextKind, {
+      creditLimit: creditLimit !== undefined ? creditLimit : existing.creditLimit,
+      cutoffDay: cutoffDay !== undefined ? cutoffDay : existing.cutoffDay,
+      paymentDueDay: paymentDueDay !== undefined ? paymentDueDay : existing.paymentDueDay,
+    }),
   };
   const v = validateAccount(clean, state.accounts, { editingId: accountId });
   if (!v.valid) return { status: 'invalid', errors: v.errors };
@@ -627,13 +711,33 @@ export async function saveGoal(draft, editingId = null) {
   return { status: 'saved', goal: record };
 }
 
-export async function contributeToGoal(goalId, amount, { recordExpense = false, accountId = null } = {}) {
+export async function contributeToGoal(
+  goalId,
+  amount,
+  {
+    recordMode = null,
+    recordExpense = false,
+    accountId = null,
+    toAccountId = null,
+    categoryId = null,
+  } = {}
+) {
   const goal = state.goals.find((g) => g.id === goalId);
   if (!goal) return { status: 'invalid', errors: ['Meta no encontrada.'] };
   const cleanAmt = Math.round(Number(amount));
   if (!Number.isFinite(cleanAmt) || cleanAmt <= 0) {
     return { status: 'invalid', errors: ['Ingresa un monto entero mayor a $0.'] };
   }
+
+  const mode = recordMode || (recordExpense ? 'expense' : 'none');
+  if (mode === 'transfer') {
+    if (!accountId || !toAccountId || accountId === toAccountId) {
+      return { status: 'invalid', errors: ['Selecciona cuentas de origen y destino distintas para transferir el ahorro.'] };
+    }
+  } else if (mode === 'expense' && !accountId) {
+    return { status: 'invalid', errors: ['Selecciona la cuenta de origen del abono.'] };
+  }
+
   const updated = { ...goal, savedAmount: Math.max(0, Math.round(Number(goal.savedAmount) || 0) + cleanAmt) };
   await saveGoalRecord(updated);
   state = {
@@ -641,12 +745,24 @@ export async function contributeToGoal(goalId, amount, { recordExpense = false, 
     goals: state.goals.map((g) => (g.id === goalId ? updated : g)),
   };
 
-  if (recordExpense && accountId) {
+  if (mode === 'transfer') {
+    await saveTransaction(
+      {
+        type: 'transfer',
+        amount: cleanAmt,
+        accountId,
+        toAccountId,
+        date: getTodayColombia(),
+        note: `Ahorro: ${goal.name}`,
+      },
+      { allowDuplicate: true }
+    );
+  } else if (mode === 'expense') {
     await saveTransaction(
       {
         type: 'expense',
         amount: cleanAmt,
-        categoryId: 'otros_gastos',
+        categoryId: categoryId || 'otros_gastos',
         accountId,
         date: getTodayColombia(),
         note: `Ahorro: ${goal.name}`,
@@ -669,6 +785,7 @@ export async function deleteGoal(id) {
 export async function saveRecurring(draft, editingId = null) {
   const clean = {
     name: String(draft.name || '').trim(),
+    kind: draft.kind === 'income' ? 'income' : 'expense',
     amount: Math.round(Number(draft.amount)),
     categoryId: draft.categoryId,
     accountId: draft.accountId,
@@ -710,7 +827,10 @@ export async function toggleRecurringActive(id) {
   notify('recurring');
 }
 
-export async function markRecurringPaid(recurringId, { recordTransaction = true } = {}) {
+export async function markRecurringPaid(
+  recurringId,
+  { recordTransaction = true, amount = null, date = null, accountId = null } = {}
+) {
   const item = state.recurring.find((r) => r.id === recurringId);
   if (!item) return { status: 'invalid', errors: ['Pago fijo no encontrado.'] };
 
@@ -720,32 +840,73 @@ export async function markRecurringPaid(recurringId, { recordTransaction = true 
     return { status: 'already_paid', dueInfo };
   }
 
-  const paidPeriods = [...(Array.isArray(item.paidPeriods) ? item.paidPeriods : []), dueInfo.periodKey];
+  const finalAmount = amount !== null && amount !== undefined ? Math.round(Number(amount)) : Math.round(Number(item.amount));
+  if (!Number.isFinite(finalAmount) || finalAmount <= 0) {
+    return { status: 'invalid', errors: ['Ingresa un monto entero mayor a $0.'] };
+  }
+  const finalDate = date || today;
+  const finalAccountId = accountId || item.accountId;
+  const txType = item.kind === 'income' ? 'income' : 'expense';
+  let createdTxId = null;
+
+  const prevItemSnapshot = { ...item, paidPeriods: Array.isArray(item.paidPeriods) ? [...item.paidPeriods] : [] };
+
+  if (recordTransaction) {
+    const txRes = await saveTransaction(
+      {
+        type: txType,
+        amount: finalAmount,
+        categoryId: item.categoryId,
+        accountId: finalAccountId,
+        date: finalDate,
+        note: `${txType === 'income' ? 'Ingreso fijo' : 'Pago fijo'}: ${item.name}`,
+      },
+      { allowDuplicate: true }
+    );
+    if (txRes.status !== 'saved') {
+      return { status: 'invalid', errors: txRes.errors || ['No se pudo registrar el movimiento.'] };
+    }
+    createdTxId = txRes.transaction.id;
+  }
+
+  const periodEntry = {
+    periodKey: dueInfo.periodKey,
+    txId: createdTxId,
+    amount: finalAmount,
+    paidAt: getColombiaISO(),
+  };
+  const paidPeriods = [...(Array.isArray(item.paidPeriods) ? item.paidPeriods : []), periodEntry];
   const updatedItem = { ...item, paidPeriods };
   await saveRecurringRecord(updatedItem);
 
+  recurringUndoStack.set(recurringId, { item: prevItemSnapshot, txId: createdTxId });
   state = {
     ...state,
     recurring: state.recurring.map((r) => (r.id === recurringId ? updatedItem : r)),
   };
+  notify('recurring');
 
-  if (recordTransaction) {
-    await saveTransaction(
-      {
-        type: 'expense',
-        amount: item.amount,
-        categoryId: item.categoryId,
-        accountId: item.accountId,
-        date: today,
-        note: `Pago fijo: ${item.name}`,
-      },
-      { allowDuplicate: true }
-    );
-  } else {
-    notify('recurring');
+  return { status: 'paid', recurring: updatedItem, periodKey: dueInfo.periodKey, txId: createdTxId };
+}
+
+export async function undoMarkRecurringPaid(recurringId) {
+  const snap = recurringUndoStack.get(recurringId);
+  if (!snap) return false;
+  recurringUndoStack.delete(recurringId);
+  await saveRecurringRecord(snap.item);
+  let nextTxs = state.transactions;
+  if (snap.txId) {
+    await deleteTransactionRecord(snap.txId);
+    nextTxs = state.transactions.filter((t) => t.id !== snap.txId);
   }
-
-  return { status: 'paid', recurring: updatedItem, periodKey: dueInfo.periodKey };
+  state = {
+    ...state,
+    recurring: state.recurring.map((r) => (r.id === recurringId ? snap.item : r)),
+    transactions: nextTxs,
+  };
+  notify('transactions');
+  notify('recurring');
+  return true;
 }
 
 export async function deleteRecurring(id) {
@@ -760,11 +921,21 @@ export async function deleteLearnedRule(id) {
   notify('learnedRules');
 }
 
-export async function performBackupExport() {
+export async function performBackupExport({ commitTimestamp = true } = {}) {
+  if (!commitTimestamp) {
+    return buildBackupPayload();
+  }
   const { payload, updatedSettings } = await exportFullBackup();
   state = { ...state, settings: updatedSettings };
   notify('settings');
   return payload;
+}
+
+export async function confirmBackupExported(exportedAt) {
+  const updatedSettings = await markBackupCompleted(exportedAt);
+  state = { ...state, settings: updatedSettings };
+  notify('settings');
+  return updatedSettings;
 }
 
 export async function performBackupImport(payload, mode = 'replace') {
@@ -784,6 +955,7 @@ export async function performCSVImport(transactions) {
 export async function resetAllData() {
   const data = await clearAllUserData();
   undoStack.clear();
+  recurringUndoStack.clear();
   state = {
     ...state,
     ...data,

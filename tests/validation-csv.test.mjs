@@ -8,6 +8,7 @@ import { DEFAULT_ACCOUNTS, DEFAULT_CATEGORIES } from '../src/core/constants.js';
 import { getCurrentMonthColombia, getTodayColombia, isValidISODate } from '../src/core/colombia-time.js';
 import { formatCOP, formatCompactCOP, formatInputDigitsCOP, formatSignedCOP, parseCOPInput, parseSignedCOPInput, sanitizeDigitsOnly } from '../src/core/currency.js';
 import { exportTransactionsToCSV, parseTransactionsFromCSV } from '../src/core/csv.js';
+import { extractKeywords } from '../src/core/learning.js';
 import {
   findPotentialDuplicate,
   validateAccount,
@@ -113,8 +114,16 @@ describe('validation & duplicate detection', () => {
     assert.equal(validateBudget({ categoryId: 'alimentacion', monthlyLimit: -1 }).valid, false);
     assert.equal(validateGoal({ name: 'Viaje', targetAmount: 1000000, savedAmount: 0 }).valid, true);
     assert.equal(validateRecurring({ name: 'Internet', amount: 90000, frequency: 'mensual', dueDay: 15, categoryId: 'servicios', accountId: 'banco' }).valid, true);
+    assert.equal(validateRecurring({ name: 'Quincena', amount: 90000, frequency: 'quincenal', dueDay: 16, categoryId: 'servicios', accountId: 'banco' }).valid, false);
+    assert.equal(validateRecurring({ name: 'Quincena', amount: 90000, frequency: 'quincenal', dueDay: 15, categoryId: 'servicios', accountId: 'banco' }).valid, true);
     assert.equal(validateBackupPayload({ app: 'Otro', transactions: [] }).valid, false);
     assert.equal(validateBackupPayload({ app: 'Mis Finanzas', transactions: [] }).valid, true);
+    assert.equal(validateBackupPayload({ app: 'Mis Finanzas', transactions: [{ date: '2026-02-30', type: 'expense', amount: 1000 }] }).valid, false);
+    assert.equal(validateBackupPayload({ app: 'Mis Finanzas', transactions: [], accounts: [{ name: 'Sin id' }] }).valid, false);
+    assert.equal(validateBackupPayload({ app: 'Mis Finanzas', transactions: [], budgets: [{ monthlyLimit: 1000 }] }).valid, false);
+
+    // Stopwords skipped by learning
+    assert.deepEqual(extractKeywords('pague recibo factura cuota cuotas daviplata luquitas milloncito'), []);
   });
 
   it('detects potential duplicate within 60 seconds window', () => {
@@ -137,7 +146,7 @@ describe('validation & duplicate detection', () => {
 });
 
 describe('CSV export & round-trip import', () => {
-  it('exports UTF-8 BOM CSV with RFC 4180 escaping and imports back identically', () => {
+  it('exports UTF-8 BOM CSV with RFC 4180 escaping, formula neutralization, and imports back identically', () => {
     const accountsMap = Object.fromEntries(DEFAULT_ACCOUNTS.map((a) => [a.id, a]));
     const categoriesMap = Object.fromEntries(DEFAULT_CATEGORIES.map((c) => [c.id, c]));
     const txs = [
@@ -161,34 +170,77 @@ describe('CSV export & round-trip import', () => {
         date: '2026-12-25',
         note: 'Recarga Nequi',
       },
+      {
+        id: '3',
+        type: 'expense',
+        amount: 5000,
+        categoryId: 'otros_gastos',
+        accountId: 'efectivo',
+        toAccountId: null,
+        date: '2026-12-24',
+        note: '=SUM(A1:A2)',
+      },
     ];
 
     const csv = exportTransactionsToCSV(txs, { categoriesMap, accountsMap });
     assert.ok(csv.startsWith('\uFEFFFecha,Tipo,Monto_COP,Categoria,Cuenta,Cuenta_Destino,Nota'));
+    assert.ok(csv.includes("'=SUM(A1:A2)"), 'Formula injection must be prefixed with single quote');
 
     const parsed = parseTransactionsFromCSV(csv, { categories: DEFAULT_CATEGORIES, accounts: DEFAULT_ACCOUNTS });
     assert.equal(parsed.errors.length, 0);
-    assert.equal(parsed.transactions.length, 2);
+    assert.equal(parsed.warnings.length, 0);
+    assert.equal(parsed.transactions.length, 3);
     assert.equal(parsed.transactions[0].note, 'Almuerzo "ejecutivo", con jugo');
     assert.equal(parsed.transactions[0].amount, 18500);
     assert.equal(parsed.transactions[1].type, 'transfer');
     assert.equal(parsed.transactions[1].accountId, 'banco');
     assert.equal(parsed.transactions[1].toAccountId, 'nequi');
+    assert.equal(parsed.transactions[2].note, '=SUM(A1:A2)');
+
+    // Re-importing against existingTransactions skips duplicates
+    const dupRes = parseTransactionsFromCSV(csv, {
+      categories: DEFAULT_CATEGORIES,
+      accounts: DEFAULT_ACCOUNTS,
+      existingTransactions: txs,
+    });
+    assert.equal(dupRes.transactions.length, 0);
+    assert.equal(dupRes.skippedDuplicates, 3);
+
+    // Semicolon-delimited Colombian Excel CSV + unknown account warning
+    const semiCsv = '\uFEFFFecha;Tipo;Monto_COP;Categoria;Cuenta;Cuenta_Destino;Nota\r\n2026-12-20;Gasto;12000;Mercado;Cuenta Rara;;Huevos';
+    const semiParsed = parseTransactionsFromCSV(semiCsv, { categories: DEFAULT_CATEGORIES, accounts: DEFAULT_ACCOUNTS });
+    assert.equal(semiParsed.errors.length, 0);
+    assert.equal(semiParsed.transactions.length, 1);
+    assert.equal(semiParsed.transactions[0].amount, 12000);
+    assert.equal(semiParsed.warnings.length, 1);
   });
 });
 
 describe('Static offline & GitHub Pages integrity', () => {
-  it('verifies every PRECACHE_ASSETS entry in sw.js exists on disk', () => {
+  it('verifies every PRECACHE_ASSETS entry in sw.js exists on disk and covers all src/ and styles/ files', () => {
     const swText = fs.readFileSync(path.join(REPO_ROOT, 'sw.js'), 'utf8');
     const match = /PRECACHE_ASSETS\s*=\s*\[([\s\S]*?)\];/.exec(swText);
     assert.ok(match, 'PRECACHE_ASSETS array missing in sw.js');
     const entries = [...match[1].matchAll(/'([^']+)'/g)].map((m) => m[1]);
     assert.ok(entries.length >= 25);
+    const entrySet = new Set(entries);
     for (const rel of entries) {
       const target = rel === './' ? 'index.html' : rel.replace(/^\.\//, '');
       const fullPath = path.join(REPO_ROOT, target);
       assert.ok(fs.existsSync(fullPath), `Missing precache asset on disk: ${rel}`);
     }
+    const walkAssets = (dir) => {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) walkAssets(full);
+        else if (/\.(js|css)$/.test(entry.name)) {
+          const relPath = `./${path.relative(REPO_ROOT, full).replace(/\\/g, '/')}`;
+          assert.ok(entrySet.has(relPath), `Runtime file missing from sw.js PRECACHE_ASSETS: ${relPath}`);
+        }
+      }
+    };
+    walkAssets(path.join(REPO_ROOT, 'src'));
+    walkAssets(path.join(REPO_ROOT, 'styles'));
   });
 
   it('verifies zero external CDN URLs and zero root-absolute asset paths in runtime files', () => {
@@ -218,10 +270,10 @@ describe('Static offline & GitHub Pages integrity', () => {
     }
   });
 
-  it('verifies sw.js uses versioned >= v4 cache, cache:reload install, SKIP_WAITING, network-first, and never touches IndexedDB', () => {
+  it('verifies sw.js uses versioned >= v6 cache, cache:reload install, SKIP_WAITING, cache-first assets, and never touches IndexedDB', () => {
     const swText = fs.readFileSync(path.join(REPO_ROOT, 'sw.js'), 'utf8');
     const verMatch = /CACHE_VERSION\s*=\s*'v(\d+)'/.exec(swText);
-    assert.ok(verMatch && Number(verMatch[1]) >= 4, 'CACHE_VERSION must be >= v4');
+    assert.ok(verMatch && Number(verMatch[1]) >= 6, 'CACHE_VERSION must be >= v6');
     assert.match(swText, /SKIP_WAITING/);
     assert.match(swText, /cache:\s*'reload'/);
     assert.match(swText, /cache:\s*'no-cache'/);
@@ -295,5 +347,47 @@ describe('storage persistence service', () => {
       },
     });
     assert.equal(errored.status, 'not_persisted');
+  });
+});
+
+import {
+  createPinCredentials,
+  isValidPinFormat,
+  verifyPin,
+} from '../src/services/pin-lock.js';
+
+describe('Wave B: credit card metadata validation and local PIN crypto', () => {
+  it('validates optional creditLimit, cutoffDay, and paymentDueDay on credit accounts', () => {
+    assert.equal(
+      validateAccount({ name: 'Visa Oro', kind: 'credit', initialBalance: -100000, creditLimit: 5000000, cutoffDay: 15, paymentDueDay: 5 }, DEFAULT_ACCOUNTS).valid,
+      true
+    );
+    assert.equal(
+      validateAccount({ name: 'Visa Oro', kind: 'credit', initialBalance: 0, creditLimit: 0 }, DEFAULT_ACCOUNTS).valid,
+      false
+    );
+    assert.equal(
+      validateAccount({ name: 'Visa Oro', kind: 'credit', initialBalance: 0, cutoffDay: 32 }, DEFAULT_ACCOUNTS).valid,
+      false
+    );
+    assert.equal(
+      validateAccount({ name: 'Visa Oro', kind: 'credit', initialBalance: 0, paymentDueDay: 0 }, DEFAULT_ACCOUNTS).valid,
+      false
+    );
+  });
+
+  it('hashes and verifies local 4-6 digit PINs using salted SHA-256', async () => {
+    assert.equal(isValidPinFormat('123'), false);
+    assert.equal(isValidPinFormat('1234'), true);
+    assert.equal(isValidPinFormat('123456'), true);
+    assert.equal(isValidPinFormat('1234567'), false);
+    assert.equal(isValidPinFormat('12ab'), false);
+
+    const creds = await createPinCredentials('2468');
+    assert.ok(creds.pinSalt.length === 32);
+    assert.ok(creds.pinHash.length === 64);
+    assert.equal(await verifyPin('2468', creds.pinSalt, creds.pinHash), true);
+    assert.equal(await verifyPin('2469', creds.pinSalt, creds.pinHash), false);
+    assert.equal(await verifyPin('', creds.pinSalt, creds.pinHash), false);
   });
 });

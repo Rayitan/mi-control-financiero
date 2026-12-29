@@ -340,4 +340,101 @@ describe('goals, recurring payments, backup reminder, and filtering', () => {
       ['1']
     );
   });
+
+  it('compares current incomplete month fairly using MTD (days 1..today) and handles paid recurring rollover across year boundary', () => {
+    const mtdTxs = [
+      { id: 'p1', type: 'expense', amount: 100000, accountId: 'nequi', categoryId: 'mercado', date: '2026-11-03' },
+      { id: 'p2', type: 'expense', amount: 500000, accountId: 'nequi', categoryId: 'vivienda', date: '2026-11-25' },
+      { id: 'c1', type: 'expense', amount: 120000, accountId: 'nequi', categoryId: 'mercado', date: '2026-12-04' },
+    ];
+    // Today is 2026-12-05 -> compares 1..5 Dec (120k) vs 1..5 Nov (100k), NOT 600k!
+    const mtdCmp = compareWithPreviousMonth(mtdTxs, '2026-12', { todayColombia: '2026-12-05' });
+    assert.equal(mtdCmp.isMTD, true);
+    assert.equal(mtdCmp.mtdDay, 5);
+    assert.equal(mtdCmp.expenseDelta, 20000);
+    assert.equal(mtdCmp.expensePercent, 20);
+    assert.equal(mtdCmp.previous.expense, 600000); // full month preserved
+
+    // Viewing past month uses full-month comparison
+    const fullCmp = compareWithPreviousMonth(mtdTxs, '2026-11', { todayColombia: '2026-12-05' });
+    assert.equal(fullCmp.isMTD, false);
+    assert.equal(fullCmp.mtdDay, null);
+
+    // Recurring paid on Dec 2026 with dueDay=1 and notifyDaysBefore=3 must alert upcoming on Dec 30
+    const nextAlert = getRecurringDueInfo(
+      { frequency: 'mensual', dueDay: 1, notifyDaysBefore: 3, paidPeriods: ['2026-12'] },
+      '2026-12-30'
+    );
+    assert.equal(nextAlert.periodKey, '2027-01');
+    assert.equal(nextAlert.dueDate, '2027-01-01');
+    assert.equal(nextAlert.daysUntil, 2);
+    assert.equal(nextAlert.isPaid, false);
+    assert.equal(nextAlert.status, 'upcoming');
+
+    // Paid on Dec 2026 with dueDay=15 stays paid on Dec 20 (outside notify window)
+    const staysPaid = getRecurringDueInfo(
+      { frequency: 'mensual', dueDay: 15, notifyDaysBefore: 3, paidPeriods: [{ periodKey: '2026-12', amount: 100000 }] },
+      '2026-12-20'
+    );
+    assert.equal(staysPaid.status, 'paid');
+    assert.equal(staysPaid.isPaid, true);
+  });
+});
+
+import { calculateMonthlyPace, getCreditCardDueAlerts } from '../src/core/calculations.js';
+
+describe('Wave B: monthly pace, credit card due alerts, and history sortBy', () => {
+  it('computes dailyAverage, projection, and dailyBudgetAvailable', () => {
+    const txs = [
+      { type: 'expense', amount: 100000, date: '2026-12-01' },
+      { type: 'expense', amount: 200000, date: '2026-12-05' },
+      { type: 'transfer', amount: 500000, date: '2026-12-05' },
+    ];
+    const pace = calculateMonthlyPace(txs, '2026-12', {
+      todayColombia: '2026-12-10',
+      totalBudgetLimit: 1000000,
+    });
+    assert.equal(pace.daysElapsed, 10);
+    assert.equal(pace.daysTotal, 31);
+    assert.equal(pace.daysRemaining, 21);
+    assert.equal(pace.dailyAverage, 30000);
+    assert.equal(pace.projectedTotal, 930000);
+    assert.equal(pace.dailyBudgetAvailable, Math.round(700000 / 21));
+  });
+
+  it('returns credit card payment due alerts within 5 days when card has debt', () => {
+    const accounts = [
+      { id: 'tc_a', name: 'TC A', kind: 'credit', paymentDueDay: 30, hidden: false },
+      { id: 'tc_b', name: 'TC B', kind: 'credit', paymentDueDay: 28, hidden: false },
+      { id: 'tc_c', name: 'TC C', kind: 'credit', paymentDueDay: 15, hidden: false },
+    ];
+    const alerts = getCreditCardDueAlerts(
+      accounts,
+      { creditDebtByAccount: { tc_a: 250000, tc_b: 0, tc_c: 50000 } },
+      '2026-12-27',
+      5
+    );
+    assert.equal(alerts.length, 1);
+    assert.equal(alerts[0].account.id, 'tc_a');
+    assert.equal(alerts[0].daysUntil, 3);
+    assert.equal(alerts[0].debt, 250000);
+  });
+
+  it('sorts filtered transactions by amount_desc and amount_asc', () => {
+    const accountsMap = Object.fromEntries(DEFAULT_ACCOUNTS.map((a) => [a.id, a]));
+    const categoriesMap = Object.fromEntries(DEFAULT_CATEGORIES.map((c) => [c.id, c]));
+    const list = [
+      { id: 'a', type: 'expense', amount: 25000, categoryId: 'alimentacion', accountId: 'nequi', date: '2026-12-20' },
+      { id: 'b', type: 'expense', amount: 5000, categoryId: 'transporte', accountId: 'efectivo', date: '2026-12-22' },
+      { id: 'c', type: 'expense', amount: 120000, categoryId: 'mercado', accountId: 'nequi', date: '2026-12-21' },
+    ];
+    assert.deepEqual(
+      filterTransactions(list, { sortBy: 'amount_desc' }, { accountsMap, categoriesMap }).map((x) => x.id),
+      ['c', 'a', 'b']
+    );
+    assert.deepEqual(
+      filterTransactions(list, { sortBy: 'amount_asc' }, { accountsMap, categoriesMap }).map((x) => x.id),
+      ['b', 'a', 'c']
+    );
+  });
 });

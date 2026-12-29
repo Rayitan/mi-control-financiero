@@ -25,8 +25,12 @@
   font-size: var(--text-sm);
   font-weight: 600;
   color: var(--brand);
-  padding: 4px 6px;
+  min-height: 34px;
+  padding: 6px 8px;
   border-radius: var(--radius-xs);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
 }
 
 .card-link.text-expense {
@@ -67,8 +71,8 @@
 }
 
 .month-nav-btn {
-  width: 34px;
-  height: 34px;
+  width: 40px;
+  height: 40px;
   border-radius: 50%;
   display: inline-flex;
   align-items: center;
@@ -180,7 +184,8 @@
 }
 
 .account-pill {
-  background: rgba(255, 255, 255, 0.14);
+  background: var(--hero-pill-bg);
+  border: 1px solid var(--hero-pill-border);
   border-radius: var(--radius-sm);
   padding: 9px 10px;
   text-align: left;
@@ -352,26 +357,27 @@
 }
 
 .alert-btn {
-  padding: 6px 10px;
+  min-height: 36px;
+  padding: 8px 12px;
   border-radius: var(--radius-xs);
   font-size: 12px;
   font-weight: 700;
-  background: rgba(255, 255, 255, 0.72);
+  background: var(--alert-btn-bg);
   color: inherit;
   white-space: nowrap;
 }
 
-:root[data-theme="dark"] .alert-btn {
-  background: rgba(255, 255, 255, 0.14);
-}
-
 .alert-link-subtle {
+  min-height: 32px;
+  padding: 6px 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   font-size: 11px;
   font-weight: 600;
   text-decoration: underline;
   color: inherit;
-  opacity: 0.85;
-  padding: 2px 4px;
+  opacity: 0.92;
 }
 
 /* Charts */
@@ -657,7 +663,7 @@
   justify-content: center;
   gap: 5px;
   padding: 8px 13px;
-  min-height: 36px;
+  min-height: 40px;
   border-radius: var(--radius-pill);
   border: 1px solid var(--border-strong);
   background: var(--surface);
@@ -772,7 +778,7 @@
 .segmented.cols-3 { grid-template-columns: repeat(3, 1fr); }
 
 .seg-btn {
-  min-height: 38px;
+  min-height: 40px;
   border-radius: 12px;
   font-size: var(--text-sm);
   font-weight: 600;
@@ -1271,8 +1277,8 @@
 }
 
 .swatch-btn {
-  width: 34px;
-  height: 34px;
+  width: 38px;
+  height: 38px;
   border-radius: 50%;
   border: 2px solid transparent;
   box-shadow: inset 0 0 0 2px rgba(255, 255, 255, 0.45);
@@ -1349,9 +1355,10 @@
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 3px 9px;
+  padding: 4px 10px;
   border-radius: var(--radius-pill);
-  background: rgba(255, 255, 255, 0.18);
+  background: var(--hero-pill-bg);
+  border: 1px solid var(--hero-pill-border);
   font-size: 11px;
   font-weight: 700;
   color: #FFFFFF;
@@ -1416,8 +1423,11 @@
 
 .credit-card-pay-btn {
   flex-shrink: 0;
-  min-height: 36px;
-  padding: 0 12px;
+  min-height: 40px;
+  padding: 0 14px;
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  color: var(--brand);
 }
 
 /* Dashboard filter bar */
@@ -1562,7 +1572,7 @@
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  min-height: 36px;
+  min-height: 40px;
   padding: 6px 10px;
   border-radius: var(--radius-pill);
   background: var(--surface);
@@ -1624,8 +1634,8 @@
 }
 
 .btn-xs {
-  min-height: 30px;
-  padding: 0 10px;
+  min-height: 34px;
+  padding: 0 12px;
   font-size: 12px;
   font-weight: 700;
   border-radius: var(--radius-pill);
@@ -1638,7 +1648,8 @@
 
 .qa-draft-new-cat-btn {
   font-size: 11px;
-  padding: 2px 4px;
+  min-height: 34px;
+  padding: 4px 8px;
   white-space: nowrap;
   flex-shrink: 0;
 }
@@ -1695,7 +1706,7 @@
 
 .sign-toggle-btn.is-negative {
   background: var(--expense);
-  color: #FFFFFF;
+  color: var(--sign-neg-color);
   border-color: var(--expense);
 }
 
@@ -1721,4 +1732,157 @@
   padding: 8px 0;
   font-variant-numeric: tabular-nums;
   box-shadow: none !important;
+}
+
+.signed-input-field:focus-visible,
+.amount-input-big:focus-visible {
+  outline: none;
+}
+
+.donut-slice:focus-visible,
+[data-month-idx]:focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: 2px;
+}
+
+.hist-load-more-wrap {
+  display: flex;
+  justify-content: center;
+  padding: 8px 0 4px;
+}
+
+/* Wave B: Patrimonio neto, credit utilization, monthly pace, history actions & PIN lock */
+.hero-net-worth {
+  position: relative;
+  z-index: 1;
+  margin-top: 6px;
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.94);
+}
+
+.credit-limit-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.credit-limit-bar {
+  height: 7px;
+}
+
+.credit-limit-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.credit-cycle-meta {
+  font-size: 11px;
+  color: var(--text-muted);
+  font-weight: 500;
+}
+
+.pace-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.pace-stats-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--sp-3);
+}
+
+.pace-stats-grid > div {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+}
+
+.pace-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.pace-value {
+  font-size: var(--text-base);
+  font-weight: 700;
+  color: var(--text);
+}
+
+.dash-filter-scope {
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+  margin-top: -4px;
+}
+
+.hist-actions-row {
+  display: flex;
+  align-items: flex-end;
+  gap: var(--sp-2);
+}
+
+.hist-export-btn {
+  min-height: 46px;
+  height: 46px;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.pin-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 120;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--sp-5);
+  background: var(--bg);
+}
+
+.pin-card {
+  width: 100%;
+  max-width: 360px;
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-xl);
+  padding: var(--sp-6) var(--sp-5);
+  box-shadow: var(--shadow-md);
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+  text-align: center;
+}
+
+.pin-title {
+  font-size: var(--text-xl);
+  font-weight: 700;
+  color: var(--text);
+  letter-spacing: -0.02em;
+}
+
+.pin-sub {
+  font-size: var(--text-sm);
+  color: var(--text-muted);
+  margin-bottom: 4px;
+}
+
+.pin-input {
+  text-align: center;
+  font-size: 1.35rem;
+  font-weight: 700;
+  letter-spacing: 0.35em;
+  font-variant-numeric: tabular-nums;
 }

@@ -19,9 +19,36 @@ export function renderCategoryDonut(
   }
 
   let selectedId = null;
+  let expanded = false;
   const radius = 72;
   const strokeWidth = 24;
   const circumference = 2 * Math.PI * radius;
+
+  const wrapCenterLabel = (label) => {
+    const clean = String(label || '').trim();
+    if (clean.length <= 15) {
+      return `<text x="98" y="90" text-anchor="middle" class="donut-center-label">${escapeHtml(clean)}</text>`;
+    }
+    const words = clean.split(/\s+/);
+    let line1 = '';
+    let line2 = '';
+    for (const w of words) {
+      if ((`${line1} ${w}`).trim().length <= 14 || !line1) line1 = (`${line1} ${w}`).trim();
+      else line2 = (`${line2} ${w}`).trim();
+    }
+    if (!line2) {
+      line1 = clean.slice(0, 14);
+      line2 = clean.slice(14, 28);
+    } else if (line2.length > 15) {
+      line2 = `${line2.slice(0, 14)}…`;
+    }
+    return `
+      <text x="98" y="83" text-anchor="middle" class="donut-center-label">
+        <tspan x="98" dy="0">${escapeHtml(line1)}</tspan>
+        <tspan x="98" dy="13">${escapeHtml(line2)}</tspan>
+      </text>
+    `;
+  };
 
   const paint = () => {
     let offset = 0;
@@ -40,6 +67,10 @@ export function renderCategoryDonut(
         <circle
           class="donut-slice"
           data-cat-id="${escapeHtml(item.categoryId)}"
+          role="button"
+          tabindex="0"
+          aria-label="${escapeHtml(item.name)}: ${escapeHtml(formatCOP(item.total, { masked }))} (${item.percent}%)"
+          aria-pressed="${selectedId === item.categoryId ? 'true' : 'false'}"
           cx="98"
           cy="98"
           r="${radius}"
@@ -65,7 +96,8 @@ export function renderCategoryDonut(
       ? formatCOP(activeItem.total, { masked })
       : formatCOP(breakdown.grandTotal, { masked });
 
-    const legendMarkup = breakdown.items.slice(0, 7).map((item) => `
+    const shownItems = expanded ? breakdown.items : breakdown.items.slice(0, 7);
+    const legendMarkup = shownItems.map((item) => `
       <button type="button" class="legend-row ${selectedId === item.categoryId ? 'is-selected' : ''}" data-cat-id="${escapeHtml(item.categoryId)}">
         <span class="legend-left">
           <span class="legend-swatch" style="background:${escapeHtml(item.color)}"></span>
@@ -86,27 +118,45 @@ export function renderCategoryDonut(
           <svg class="donut-svg" viewBox="0 0 196 196" role="img" aria-label="Gráfica de gastos por categoría">
             <circle cx="98" cy="98" r="${radius}" fill="none" stroke="var(--surface-muted)" stroke-width="${strokeWidth}" />
             ${slicesMarkup}
-            <text x="98" y="90" text-anchor="middle" class="donut-center-label">${escapeHtml(centerLabel.slice(0, 18))}</text>
-            <text x="98" y="112" text-anchor="middle" class="donut-center-value">${escapeHtml(centerValue)}</text>
+            ${wrapCenterLabel(centerLabel)}
+            <text x="98" y="${centerLabel.length > 15 ? '116' : '112'}" text-anchor="middle" class="donut-center-value">${escapeHtml(centerValue)}</text>
           </svg>
         </div>
         <div class="chart-legend">
           ${legendMarkup}
-          ${moreCount > 0 ? `<p class="text-muted" style="font-size:12px;text-align:center;">+ ${moreCount} categoría(s) más en Historial</p>` : ''}
+          ${moreCount > 0 ? `
+            <button type="button" class="card-link" id="donut-toggle-more" style="align-self:center;">
+              ${expanded ? 'Mostrar menos' : `Mostrar ${moreCount} categoría(s) más`}
+            </button>
+          ` : ''}
         </div>
       </div>
     `;
 
+    container.querySelector('#donut-toggle-more')?.addEventListener('click', () => {
+      expanded = !expanded;
+      paint();
+    });
+
+    const handleSelect = (id) => {
+      if (selectedId === id && typeof onSelectCategory === 'function') {
+        onSelectCategory(id);
+        return;
+      }
+      selectedId = selectedId === id ? null : id;
+      paint();
+    };
+
     container.querySelectorAll('[data-cat-id]').forEach((el) => {
-      el.addEventListener('click', () => {
-        const id = el.getAttribute('data-cat-id');
-        if (selectedId === id && typeof onSelectCategory === 'function') {
-          onSelectCategory(id);
-          return;
-        }
-        selectedId = selectedId === id ? null : id;
-        paint();
-      });
+      el.addEventListener('click', () => handleSelect(el.getAttribute('data-cat-id')));
+      if (el.tagName.toLowerCase() === 'circle') {
+        el.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            handleSelect(el.getAttribute('data-cat-id'));
+          }
+        });
+      }
     });
   };
 
@@ -168,7 +218,7 @@ export function renderSixMonthChart(container, series, { masked = false } = {}) 
       const isSelected = idx === selectedIdx;
 
       return `
-        <g data-month-idx="${idx}" style="cursor:pointer;">
+        <g data-month-idx="${idx}" role="button" tabindex="0" aria-label="${escapeHtml(item.fullLabel)}: ingresos ${escapeHtml(formatCOP(item.income, { masked }))}, gastos ${escapeHtml(formatCOP(item.expense, { masked }))}" aria-pressed="${isSelected ? 'true' : 'false'}" style="cursor:pointer;">
           <rect x="${padLeft + slotW * idx + 2}" y="${padTop}" width="${slotW - 4}" height="${plotH + padBottom - 4}" rx="8" fill="${isSelected ? 'var(--surface-muted)' : 'transparent'}" />
           <rect x="${cx - barW - 2}" y="${incY}" width="${barW}" height="${incH}" rx="4" fill="var(--income)" opacity="${isSelected ? 1 : 0.72}" />
           <rect x="${cx + 2}" y="${expY}" width="${barW}" height="${expH}" rx="4" fill="var(--expense)" opacity="${isSelected ? 1 : 0.72}" />
@@ -201,9 +251,16 @@ export function renderSixMonthChart(container, series, { masked = false } = {}) 
     `;
 
     container.querySelectorAll('[data-month-idx]').forEach((el) => {
-      el.addEventListener('click', () => {
+      const selectBar = () => {
         selectedIdx = Number(el.getAttribute('data-month-idx'));
         paint();
+      };
+      el.addEventListener('click', selectBar);
+      el.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          selectBar();
+        }
       });
     });
   };

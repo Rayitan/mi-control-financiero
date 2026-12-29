@@ -140,7 +140,7 @@ export function validateRecurring(item) {
     errors.push('Selecciona una frecuencia válida.');
   }
   const dueDay = Number(item?.dueDay);
-  const maxDay = item?.frequency === 'semanal' ? 7 : 31;
+  const maxDay = item?.frequency === 'semanal' ? 7 : item?.frequency === 'quincenal' ? 15 : 31;
   if (!Number.isInteger(dueDay) || dueDay < 1 || dueDay > maxDay) {
     errors.push(`El día debe estar entre 1 y ${maxDay}.`);
   }
@@ -153,6 +153,16 @@ export function validateRecurring(item) {
   if (!item?.categoryId) errors.push('Selecciona una categoría.');
   if (!item?.accountId) errors.push('Selecciona una cuenta.');
   return { valid: errors.length === 0, errors };
+}
+
+function hasValidStringKey(list, keyField = 'id') {
+  for (let i = 0; i < list.length; i += 1) {
+    const item = list[i];
+    if (!item || typeof item !== 'object' || typeof item[keyField] !== 'string' || !item[keyField].trim()) {
+      return i + 1;
+    }
+  }
+  return 0;
 }
 
 export function validateBackupPayload(payload) {
@@ -174,13 +184,39 @@ export function validateBackupPayload(payload) {
   const recurring = Array.isArray(payload.recurring) ? payload.recurring : [];
   const learnedRules = Array.isArray(payload.learnedRules) ? payload.learnedRules : [];
 
+  const validTypes = new Set(['expense', 'income', 'transfer']);
   if (transactions) {
     for (let i = 0; i < transactions.length; i += 1) {
       const tx = transactions[i];
-      if (!tx || typeof tx !== 'object' || !tx.date || !tx.type || !(Number(tx.amount) > 0)) {
+      const amount = Number(tx?.amount);
+      if (
+        !tx
+        || typeof tx !== 'object'
+        || !isValidISODate(tx.date)
+        || !validTypes.has(tx.type)
+        || !Number.isFinite(amount)
+        || !Number.isInteger(amount)
+        || amount <= 0
+      ) {
         errors.push(`Movimiento inválido en la posición ${i + 1}.`);
         break;
       }
+    }
+  }
+
+  const badChecks = [
+    [accounts, 'id', 'cuenta'],
+    [categories, 'id', 'categoría'],
+    [budgets, 'categoryId', 'presupuesto'],
+    [goals, 'id', 'meta'],
+    [recurring, 'id', 'pago fijo'],
+    [learnedRules, 'id', 'regla aprendida'],
+  ];
+  for (const [list, keyField, label] of badChecks) {
+    const badPos = hasValidStringKey(list, keyField);
+    if (badPos > 0) {
+      errors.push(`Registro de ${label} inválido en la posición ${badPos} (falta identificador).`);
+      break;
     }
   }
 
@@ -219,6 +255,26 @@ export function validateAccount(account, existingAccounts = [], { editingId = nu
   const initialBalance = Number(account?.initialBalance ?? 0);
   if (!Number.isFinite(initialBalance) || !Number.isInteger(initialBalance)) {
     errors.push('El saldo inicial debe ser un número entero en COP.');
+  }
+  if (account?.kind === 'credit') {
+    if (account.creditLimit !== null && account.creditLimit !== undefined) {
+      const limit = Number(account.creditLimit);
+      if (!Number.isFinite(limit) || !Number.isInteger(limit) || limit <= 0 || limit > MAX_AMOUNT_COP) {
+        errors.push('El cupo de la tarjeta debe ser un entero mayor a $0.');
+      }
+    }
+    if (account.cutoffDay !== null && account.cutoffDay !== undefined) {
+      const cd = Number(account.cutoffDay);
+      if (!Number.isInteger(cd) || cd < 1 || cd > 31) {
+        errors.push('El día de corte debe estar entre 1 y 31.');
+      }
+    }
+    if (account.paymentDueDay !== null && account.paymentDueDay !== undefined) {
+      const dd = Number(account.paymentDueDay);
+      if (!Number.isInteger(dd) || dd < 1 || dd > 31) {
+        errors.push('El día límite de pago debe estar entre 1 y 31.');
+      }
+    }
   }
   return { valid: errors.length === 0, errors };
 }

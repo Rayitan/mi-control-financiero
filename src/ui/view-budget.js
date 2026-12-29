@@ -17,6 +17,7 @@ import {
   saveRecurring,
   setBudgetSection,
   toggleRecurringActive,
+  undoMarkRecurringPaid,
 } from '../services/state.js';
 import { escapeHtml, icon } from './icons.js';
 import { bindNumericInput } from './numeric-input.js';
@@ -31,6 +32,78 @@ const MONTH_NAMES = [
 const WEEKDAY_NAMES = [
   'Lunes', 'Martes', 'Miércoles', 'Jueves', 'Viernes', 'Sábado', 'Domingo',
 ];
+
+export function openPayRecurringSheet(item, state) {
+  const isIncome = item.kind === 'income';
+  const today = getTodayColombia();
+  const visibleAccounts = state.accounts.filter((a) => !a.hidden || a.id === item.accountId);
+  const sheet = openSheet({
+    title: isIncome ? `Registrar ingreso: ${item.name}` : `Registrar pago: ${item.name}`,
+    subtitle: 'Ajusta el monto real de este periodo si varió',
+    content: `
+      <form id="pay-rec-form" class="form-stack" novalidate>
+        <div class="field">
+          <label class="field-label" for="pr-amount">Monto real (COP)</label>
+          <input id="pr-amount" type="text" inputmode="numeric" pattern="[0-9]*" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" value="${escapeHtml(formatInputDigitsCOP(String(item.amount)))}" />
+        </div>
+        <div class="field-row-2">
+          <div class="field">
+            <label class="field-label" for="pr-date">Fecha</label>
+            <input id="pr-date" type="date" value="${escapeHtml(today)}" />
+          </div>
+          <div class="field">
+            <label class="field-label" for="pr-account">Cuenta</label>
+            <select id="pr-account">
+              ${visibleAccounts.map((a) => `<option value="${escapeHtml(a.id)}" ${item.accountId === a.id ? 'selected' : ''}>${escapeHtml(a.name)}</option>`).join('')}
+            </select>
+          </div>
+        </div>
+        <p class="field-error" id="pr-error" hidden></p>
+        <button type="submit" class="btn btn-primary btn-block mt-2" id="pr-confirm-btn">
+          ${isIncome ? 'Confirmar ingreso' : 'Confirmar pago'}
+        </button>
+      </form>
+    `,
+  });
+
+  const amtEl = sheet.bodyEl.querySelector('#pr-amount');
+  bindNumericInput(amtEl, { mode: 'cop', maxDigits: 12 });
+
+  sheet.bodyEl.querySelector('#pay-rec-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const errEl = sheet.bodyEl.querySelector('#pr-error');
+    const amount = parseCOPInput(amtEl.value);
+    if (Number.isNaN(amount) || amount <= 0) {
+      errEl.textContent = 'Ingresa un monto entero mayor a $0.';
+      errEl.hidden = false;
+      return;
+    }
+    const res = await markRecurringPaid(item.id, {
+      recordTransaction: true,
+      amount,
+      date: sheet.bodyEl.querySelector('#pr-date').value || today,
+      accountId: sheet.bodyEl.querySelector('#pr-account').value || item.accountId,
+    });
+    if (res.status === 'paid') {
+      sheet.close({ silent: true });
+      showToast(isIncome ? 'Ingreso fijo registrado' : 'Pago fijo registrado', {
+        type: 'success',
+        duration: 6000,
+        actionLabel: 'Deshacer',
+        onAction: async () => {
+          const ok = await undoMarkRecurringPaid(item.id);
+          if (ok) showToast('Registro deshecho');
+        },
+      });
+    } else if (res.status === 'already_paid') {
+      sheet.close({ silent: true });
+      showToast('Este periodo ya estaba registrado');
+    } else {
+      errEl.textContent = res.errors?.[0] || 'No se pudo registrar.';
+      errEl.hidden = false;
+    }
+  });
+}
 
 function openBudgetSheet(state, existing = null) {
   const expenseCats = state.categories.filter(
@@ -148,71 +221,121 @@ function openGoalSheet(existing = null) {
 }
 
 function openContributeGoalSheet(goal, state) {
+  const assetAccounts = state.accounts.filter((a) => !a.hidden && a.kind !== 'credit');
+  const expenseCats = state.categories.filter((c) => !c.hidden && c.type === 'expense');
+  const defaultSrc = assetAccounts[0]?.id || '';
+  const defaultDst = assetAccounts.find((a) => a.id === 'nu_cuenta' && a.id !== defaultSrc)?.id
+    || assetAccounts.find((a) => a.id !== defaultSrc)?.id
+    || '';
+  let recordMode = assetAccounts.length >= 2 ? 'transfer' : 'none';
+  let amtDraft = '';
+  let srcDraft = defaultSrc;
+  let dstDraft = defaultDst;
+  let catDraft = expenseCats.find((c) => c.id === 'otros_gastos')?.id || expenseCats[0]?.id || 'otros_gastos';
+
   const sheet = openSheet({
     title: `Abonar a ${goal.name}`,
-    subtitle: 'Aumenta tu progreso de ahorro',
-    content: `
+    subtitle: 'Aumenta tu progreso sin inflar tus gastos si transfieres entre cuentas',
+    content: '',
+  });
+
+  const renderForm = () => {
+    const assetOptions = (selected) => assetAccounts.map(
+      (a) => `<option value="${escapeHtml(a.id)}" ${selected === a.id ? 'selected' : ''}>${escapeHtml(a.name)}</option>`
+    ).join('');
+    const catOptions = expenseCats.map(
+      (c) => `<option value="${escapeHtml(c.id)}" ${catDraft === c.id ? 'selected' : ''}>${escapeHtml(c.name)}</option>`
+    ).join('');
+
+    sheet.bodyEl.innerHTML = `
       <form id="contrib-form" class="form-stack" novalidate>
         <div class="field">
           <label class="field-label" for="cf-amount">Monto a abonar (COP)</label>
-          <input id="cf-amount" type="text" inputmode="numeric" pattern="[0-9]*" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="50.000" />
+          <input id="cf-amount" type="text" inputmode="numeric" pattern="[0-9]*" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="50.000" value="${escapeHtml(amtDraft)}" />
         </div>
-        <div class="settings-row" style="padding:10px 0;border:0;">
-          <div class="settings-row-info">
-            <div class="settings-row-title" style="font-size:14px;">Descontar de una cuenta</div>
-            <div class="settings-row-sub">Registra un movimiento de ahorro en tu historial</div>
+        <div class="field">
+          <span class="field-label">Registro en historial</span>
+          <div class="segmented cols-3">
+            <button type="button" class="seg-btn ${recordMode === 'none' ? 'is-active' : ''}" data-cf-mode="none">Solo meta</button>
+            <button type="button" class="seg-btn ${recordMode === 'transfer' ? 'is-active' : ''}" data-cf-mode="transfer">Transferir</button>
+            <button type="button" class="seg-btn ${recordMode === 'expense' ? 'is-active' : ''}" data-cf-mode="expense">Como gasto</button>
           </div>
-          <label class="switch">
-            <input type="checkbox" id="cf-record-tx" />
-            <span class="switch-slider"></span>
-          </label>
         </div>
-        <div class="field" id="cf-account-wrap" hidden>
-          <label class="field-label" for="cf-account">Cuenta</label>
-          <select id="cf-account">
-            ${state.accounts.filter((a) => !a.hidden).map((a) => `<option value="${escapeHtml(a.id)}">${escapeHtml(a.name)}</option>`).join('')}
-          </select>
-        </div>
+        ${recordMode === 'transfer' ? `
+          <div class="field-row-2">
+            <div class="field">
+              <label class="field-label" for="cf-account">Desde</label>
+              <select id="cf-account">${assetOptions(srcDraft)}</select>
+            </div>
+            <div class="field">
+              <label class="field-label" for="cf-to-account">Hacia</label>
+              <select id="cf-to-account">${assetOptions(dstDraft)}</select>
+            </div>
+          </div>
+        ` : recordMode === 'expense' ? `
+          <div class="field-row-2">
+            <div class="field">
+              <label class="field-label" for="cf-account">Cuenta</label>
+              <select id="cf-account">${assetOptions(srcDraft)}</select>
+            </div>
+            <div class="field">
+              <label class="field-label" for="cf-category">Categoría</label>
+              <select id="cf-category">${catOptions}</select>
+            </div>
+          </div>
+        ` : ''}
         <p class="field-error" id="cf-error" hidden></p>
         <button type="submit" class="btn btn-primary btn-block">Registrar abono</button>
       </form>
-    `,
-  });
+    `;
 
-  const amtEl = sheet.bodyEl.querySelector('#cf-amount');
-  const toggleEl = sheet.bodyEl.querySelector('#cf-record-tx');
-  const accWrap = sheet.bodyEl.querySelector('#cf-account-wrap');
-
-  bindNumericInput(amtEl, { mode: 'cop', maxDigits: 12 });
-  toggleEl?.addEventListener('change', () => { accWrap.hidden = !toggleEl.checked; });
-
-  sheet.bodyEl.querySelector('#contrib-form')?.addEventListener('submit', async (e) => {
-    e.preventDefault();
-    const errEl = sheet.bodyEl.querySelector('#cf-error');
-    const amt = parseCOPInput(amtEl.value);
-    if (Number.isNaN(amt) || amt <= 0) {
-      errEl.textContent = 'Ingresa un monto entero mayor a $0.';
-      errEl.hidden = false;
-      return;
-    }
-    const res = await contributeToGoal(goal.id, amt, {
-      recordExpense: toggleEl.checked,
-      accountId: toggleEl.checked ? sheet.bodyEl.querySelector('#cf-account').value : null,
+    const amtEl = sheet.bodyEl.querySelector('#cf-amount');
+    bindNumericInput(amtEl, {
+      mode: 'cop',
+      maxDigits: 12,
+      onChange: (_digits, formatted) => { amtDraft = formatted; },
     });
-    if (res.status === 'saved') {
-      sheet.close({ silent: true });
-      showToast('Abono registrado', { type: 'success' });
-    } else {
-      errEl.textContent = res.errors?.[0] || 'Error al abonar.';
-      errEl.hidden = false;
-    }
-  });
+
+    sheet.bodyEl.querySelectorAll('[data-cf-mode]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        recordMode = btn.getAttribute('data-cf-mode');
+        renderForm();
+      });
+    });
+    sheet.bodyEl.querySelector('#cf-account')?.addEventListener('change', (e) => { srcDraft = e.target.value; });
+    sheet.bodyEl.querySelector('#cf-to-account')?.addEventListener('change', (e) => { dstDraft = e.target.value; });
+    sheet.bodyEl.querySelector('#cf-category')?.addEventListener('change', (e) => { catDraft = e.target.value; });
+
+    sheet.bodyEl.querySelector('#contrib-form')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const errEl = sheet.bodyEl.querySelector('#cf-error');
+      const amt = parseCOPInput(amtEl.value);
+      if (Number.isNaN(amt) || amt <= 0) {
+        errEl.textContent = 'Ingresa un monto entero mayor a $0.';
+        errEl.hidden = false;
+        return;
+      }
+      const res = await contributeToGoal(goal.id, amt, {
+        recordMode,
+        accountId: recordMode === 'none' ? null : srcDraft,
+        toAccountId: recordMode === 'transfer' ? dstDraft : null,
+        categoryId: recordMode === 'expense' ? catDraft : null,
+      });
+      if (res.status === 'saved') {
+        sheet.close({ silent: true });
+        showToast('Abono registrado', { type: 'success' });
+      } else {
+        errEl.textContent = res.errors?.[0] || 'Error al abonar.';
+        errEl.hidden = false;
+      }
+    });
+  };
+
+  renderForm();
 }
 
 function openRecurringSheet(state, existing = null) {
-  const expenseCats = state.categories.filter(
-    (c) => c.type === 'expense' && (!c.hidden || c.id === existing?.categoryId)
-  );
+  let recKind = existing?.kind === 'income' ? 'income' : 'expense';
   const visibleAccounts = state.accounts.filter(
     (a) => !a.hidden || a.id === existing?.accountId
   );
@@ -222,21 +345,27 @@ function openRecurringSheet(state, existing = null) {
   let dayDraft = String(existing?.dueDay || 1);
   let monthDraft = String(existing?.dueMonth || 1);
   let notifyDraft = String(existing?.notifyDaysBefore ?? (freq === 'anual' ? 7 : 3));
-  let catDraft = existing?.categoryId || 'servicios';
+  let catDraft = existing?.categoryId || (recKind === 'income' ? 'salario' : 'servicios');
   let accountDraft = existing?.accountId || state.settings.defaultAccountId;
 
   const sheet = openSheet({
-    title: existing ? 'Editar pago fijo' : 'Nuevo pago fijo',
+    title: existing ? 'Editar movimiento fijo' : 'Nuevo pago o ingreso fijo',
     subtitle: 'Recibe avisos dentro de la app antes del vencimiento',
     content: '',
   });
 
   const renderForm = () => {
+    const cats = state.categories.filter(
+      (c) => c.type === recKind && (!c.hidden || c.id === existing?.categoryId)
+    );
+    if (!cats.some((c) => c.id === catDraft)) {
+      catDraft = cats[0]?.id || (recKind === 'income' ? 'salario' : 'servicios');
+    }
     const dayLabel = freq === 'semanal'
       ? 'Día de la semana'
       : freq === 'quincenal'
         ? 'Día base (1-15)'
-        : 'Día de pago (1-31)';
+        : 'Día del mes (1-31)';
 
     const dayField = freq === 'semanal'
       ? `<select id="rf-day">
@@ -247,12 +376,19 @@ function openRecurringSheet(state, existing = null) {
     sheet.bodyEl.innerHTML = `
       <form id="recurring-form" class="form-stack" novalidate>
         <div class="field">
+          <span class="field-label">Tipo</span>
+          <div class="segmented cols-2">
+            <button type="button" class="seg-btn ${recKind === 'expense' ? 'is-active' : ''}" data-rec-kind="expense">Pago fijo</button>
+            <button type="button" class="seg-btn ${recKind === 'income' ? 'is-active' : ''}" data-rec-kind="income">Ingreso fijo</button>
+          </div>
+        </div>
+        <div class="field">
           <label class="field-label" for="rf-name">Concepto</label>
-          <input id="rf-name" type="text" maxlength="60" placeholder="Ej: Arriendo, Internet, Celular" value="${escapeHtml(nameDraft)}" />
+          <input id="rf-name" type="text" maxlength="60" placeholder="${recKind === 'income' ? 'Ej: Salario, Quincena' : 'Ej: Arriendo, Internet, Celular'}" value="${escapeHtml(nameDraft)}" />
         </div>
         <div class="field-row-2">
           <div class="field">
-            <label class="field-label" for="rf-amount">Monto (COP)</label>
+            <label class="field-label" for="rf-amount">Monto estimado (COP)</label>
             <input id="rf-amount" type="text" inputmode="numeric" pattern="[0-9]*" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="85.000" value="${escapeHtml(amountDraft)}" />
           </div>
           <div class="field">
@@ -294,7 +430,7 @@ function openRecurringSheet(state, existing = null) {
           <div class="field">
             <label class="field-label" for="rf-cat">Categoría</label>
             <select id="rf-cat">
-              ${expenseCats.map((c) => `<option value="${escapeHtml(c.id)}" ${catDraft === c.id ? 'selected' : ''}>${escapeHtml(c.name)}</option>`).join('')}
+              ${cats.map((c) => `<option value="${escapeHtml(c.id)}" ${catDraft === c.id ? 'selected' : ''}>${escapeHtml(c.name)}</option>`).join('')}
             </select>
           </div>
           <div class="field">
@@ -305,7 +441,7 @@ function openRecurringSheet(state, existing = null) {
           </div>
         </div>
         <p class="field-error" id="rf-error" hidden></p>
-        <button type="submit" class="btn btn-primary btn-block mt-2">Guardar pago fijo</button>
+        <button type="submit" class="btn btn-primary btn-block mt-2">Guardar</button>
       </form>
     `;
 
@@ -317,6 +453,14 @@ function openRecurringSheet(state, existing = null) {
     const catEl = sheet.bodyEl.querySelector('#rf-cat');
     const accountEl = sheet.bodyEl.querySelector('#rf-account');
 
+    sheet.bodyEl.querySelectorAll('[data-rec-kind]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const nextKind = btn.getAttribute('data-rec-kind');
+        if (nextKind === recKind) return;
+        recKind = nextKind;
+        renderForm();
+      });
+    });
     nameEl?.addEventListener('input', () => { nameDraft = nameEl.value; });
     bindNumericInput(amtEl, {
       mode: 'cop',
@@ -384,6 +528,7 @@ function openRecurringSheet(state, existing = null) {
       const res = await saveRecurring(
         {
           name: nameEl.value,
+          kind: recKind,
           amount: amt,
           frequency: freq,
           dueDay,
@@ -397,9 +542,9 @@ function openRecurringSheet(state, existing = null) {
       );
       if (res.status === 'saved') {
         sheet.close({ silent: true });
-        showToast('Pago fijo guardado', { type: 'success' });
+        showToast(recKind === 'income' ? 'Ingreso fijo guardado' : 'Pago fijo guardado', { type: 'success' });
       } else {
-        errEl.textContent = res.errors?.[0] || 'Revisa los datos del pago fijo.';
+        errEl.textContent = res.errors?.[0] || 'Revisa los datos.';
         errEl.hidden = false;
       }
     });
@@ -535,13 +680,14 @@ export function renderBudget(container, state) {
     `;
   } else {
     const recMarkup = state.recurring.map((item) => {
+      const isIncome = item.kind === 'income';
       const due = getRecurringDueInfo(item, today);
       const cat = categoriesMap[item.categoryId] || { name: item.categoryId, color: '#64748B', icon: 'repeat' };
       const accName = accountsMap[item.accountId]?.name || item.accountId;
 
       let statusBadge = `<span class="badge badge-muted">Programado</span>`;
       if (item.active === false) statusBadge = `<span class="badge badge-muted">Pausado</span>`;
-      else if (due.status === 'paid') statusBadge = `<span class="badge badge-ok">Pagado</span>`;
+      else if (due.status === 'paid') statusBadge = `<span class="badge badge-ok">${isIncome ? 'Registrado' : 'Pagado'}</span>`;
       else if (due.status === 'overdue') statusBadge = `<span class="badge badge-danger">Vencido</span>`;
       else if (due.status === 'due_today') statusBadge = `<span class="badge badge-warning">Vence hoy</span>`;
       else if (due.status === 'upcoming') statusBadge = `<span class="badge badge-warning">En ${due.daysUntil} d</span>`;
@@ -554,15 +700,15 @@ export function renderBudget(container, state) {
                 ${icon(cat.icon, { size: 17 })}
               </span>
               <div style="min-width:0;">
-                <p class="item-card-title">${escapeHtml(item.name)}</p>
+                <p class="item-card-title">${escapeHtml(item.name)} ${isIncome ? '<span class="badge badge-info">Ingreso fijo</span>' : ''}</p>
                 <p class="item-card-sub">${escapeHtml(item.frequency)} · ${escapeHtml(accName)} · ${escapeHtml(formatFullDate(due.dueDate))}</p>
               </div>
             </div>
             ${statusBadge}
           </div>
           <div class="item-card-head">
-            <span class="amount fw-700" style="font-size:17px;">${escapeHtml(formatCOP(item.amount, { masked }))}</span>
-            ${item.active !== false && !due.isPaid ? `<button type="button" class="btn btn-soft btn-sm" data-pay-rec="${escapeHtml(item.id)}">Registrar pago</button>` : ''}
+            <span class="amount fw-700 ${isIncome ? 'text-income' : ''}" style="font-size:17px;">${isIncome ? '+' : ''}${escapeHtml(formatCOP(item.amount, { masked }))}</span>
+            ${item.active !== false && !due.isPaid ? `<button type="button" class="btn btn-soft btn-sm" data-pay-rec="${escapeHtml(item.id)}">${isIncome ? 'Registrar ingreso' : 'Registrar pago'}</button>` : ''}
           </div>
           <div style="display:flex;align-items:center;justify-content:flex-end;gap:12px;padding-top:8px;border-top:1px solid var(--border);">
             <button type="button" class="card-link" data-toggle-rec="${escapeHtml(item.id)}">${item.active === false ? 'Activar' : 'Pausar'}</button>
@@ -575,15 +721,15 @@ export function renderBudget(container, state) {
 
     bodyMarkup = `
       <div style="display:flex;align-items:center;justify-content:space-between;">
-        <span class="section-label" style="margin:0;">Pagos fijos y avisos</span>
-        <button type="button" class="btn btn-primary btn-sm" id="btn-add-rec">${icon('plus', { size: 16 })}<span>Nuevo pago</span></button>
+        <span class="section-label" style="margin:0;">Pagos e ingresos fijos</span>
+        <button type="button" class="btn btn-primary btn-sm" id="btn-add-rec">${icon('plus', { size: 16 })}<span>Nuevo</span></button>
       </div>
       ${state.recurring.length > 0 ? `<div class="form-stack">${recMarkup}</div>` : `
         <div class="card">
           <div class="empty-state">
             <span class="empty-icon">${icon('repeat', { size: 22 })}</span>
-            <p class="empty-title">Sin pagos fijos</p>
-            <p class="empty-desc">Agrega arriendo, servicios o suscripciones para ver avisos dentro de la app.</p>
+            <p class="empty-title">Sin pagos ni ingresos fijos</p>
+            <p class="empty-desc">Agrega arriendo, servicios, suscripciones o sueldo para ver avisos dentro de la app.</p>
           </div>
         </div>
       `}
@@ -670,24 +816,24 @@ export function renderBudget(container, state) {
     btn.addEventListener('click', () => toggleRecurringActive(btn.getAttribute('data-toggle-rec')));
   });
   container.querySelectorAll('[data-pay-rec]').forEach((btn) => {
-    btn.addEventListener('click', async () => {
-      const res = await markRecurringPaid(btn.getAttribute('data-pay-rec'), { recordTransaction: true });
-      if (res.status === 'paid') showToast('Pago fijo registrado', { type: 'success' });
-      else if (res.status === 'already_paid') showToast('Este periodo ya estaba pagado');
+    btn.addEventListener('click', () => {
+      const item = state.recurring.find((x) => x.id === btn.getAttribute('data-pay-rec'));
+      if (item) openPayRecurringSheet(item, state);
     });
   });
   container.querySelectorAll('[data-del-rec]').forEach((btn) => {
     btn.addEventListener('click', async () => {
       const item = state.recurring.find((x) => x.id === btn.getAttribute('data-del-rec'));
+      const isIncome = item?.kind === 'income';
       const ok = await confirmDialog({
-        title: '¿Borrar pago fijo?',
-        message: `Se eliminará "${item?.name || ''}". Los pagos ya registrados seguirán en tu historial.`,
+        title: isIncome ? '¿Borrar ingreso fijo?' : '¿Borrar pago fijo?',
+        message: `Se eliminará "${item?.name || ''}". Los registros previos seguirán en tu historial.`,
         confirmLabel: 'Borrar',
         danger: true,
       });
       if (ok) {
         await deleteRecurring(item.id);
-        showToast('Pago fijo eliminado');
+        showToast(isIncome ? 'Ingreso fijo eliminado' : 'Pago fijo eliminado');
       }
     });
   });

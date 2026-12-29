@@ -125,7 +125,7 @@ describe('60 Colombian test phrases suite (slang, credit cards, transfers, ambig
     { q: 'compré una arepa con queso por 4500 en efectivo', type: 'expense', amount: 4500, categoryId: 'alimentacion', accountId: 'efectivo' },
     { q: 'compré dos empanadas en tres mil quinientos con Nequi', type: 'expense', amount: 3500, categoryId: 'alimentacion', accountId: 'nequi' },
     { q: 'pagué media luca de tinto en efectivo', type: 'expense', amount: 500, categoryId: 'alimentacion', accountId: 'efectivo' },
-    { q: 'quinientos pesos de pan en efectivo', type: 'expense', amount: 500000, categoryId: 'alimentacion', accountId: 'efectivo' },
+    { q: 'quinientos pesos de pan en efectivo', type: 'expense', amount: null, needsAmount: true, amountPromptReason: 'ambiguous_amount', amountCandidates: [500, 500000], categoryId: 'alimentacion', accountId: 'efectivo' },
     { q: 'gasté ciento veinte mil en el D1 con Nequi', type: 'expense', amount: 120000, categoryId: 'mercado', accountId: 'nequi' },
     { q: 'pagué doscientos treinta y cinco mil de arriendo con Bancolombia', type: 'expense', amount: 235000, categoryId: 'vivienda', accountId: 'banco' },
     { q: 'pagué un palo y medio de arriendo con Bancolombia', type: 'expense', amount: 1500000, categoryId: 'vivienda', accountId: 'banco' },
@@ -162,6 +162,12 @@ describe('60 Colombian test phrases suite (slang, credit cards, transfers, ambig
       if (tc.toAccountId !== undefined) assert.equal(item.toAccountId, tc.toAccountId, `toAccountId mismatch for "${tc.q}"`);
       if (tc.date !== undefined) assert.equal(item.date, tc.date, `date mismatch for "${tc.q}"`);
       if (tc.needsAmount) assert.equal(item.needsAmount, true);
+      if (tc.amountPromptReason !== undefined) {
+        assert.equal(item.amountPromptReason, tc.amountPromptReason, `amountPromptReason mismatch for "${tc.q}"`);
+      }
+      if (tc.amountCandidates !== undefined) {
+        assert.deepEqual(item.amountCandidates, tc.amountCandidates, `amountCandidates mismatch for "${tc.q}"`);
+      }
       if (tc.prompt) {
         assert.equal(item.accountPromptReason, tc.prompt, `prompt mismatch for "${tc.q}"`);
         assert.ok(item.accountCandidates.length >= 1, `expected candidates for "${tc.q}"`);
@@ -296,15 +302,48 @@ describe('multi-expense phrases, compound money formats, dates, learning, and hi
   });
 });
 
-describe('sub-1000 pesos shorthand, luquitas/barras slang, quantities, and dates', () => {
-  it('interprets peso amounts under 1000 as thousands', () => {
+describe('sub-1000 pesos shorthand, 500-999 ambiguity, luquitas/barras slang, quantities, and dates', () => {
+  it('resolves 1-499 as thousands and asks with buttons for 500-999 without mil/lucas', () => {
     assert.equal(parseMoneyAmount('3 pesos').amount, 3000);
     assert.equal(parseMoneyAmount('tres pesos').amount, 3000);
     assert.equal(parseMoneyAmount('$250').amount, 250000);
     assert.equal(parseMoneyAmount('$3').amount, 3000);
-    assert.equal(parseMoneyAmount('gasté 999 pesos en efectivo').amount, 999000);
+    assert.equal(parseMoneyAmount('gasté 499 en pan con efectivo').amount, 499000);
     assert.equal(parseMoneyAmount('gasté 1000 pesos en efectivo').amount, 1000);
     assert.equal(parseMoneyAmount('pagué media luca').amount, 500);
+    assert.equal(parseMoneyAmount('500 mil').amount, 500000);
+    assert.equal(parseMoneyAmount('900 mil').amount, 900000);
+    assert.equal(parseMoneyAmount('900 lucas').amount, 900000);
+    assert.equal(parseMoneyAmount('900 luquitas').amount, 900000);
+    assert.equal(parseMoneyAmount('900 barras').amount, 900000);
+
+    const ambiguousCases = [
+      { q: 'gasté 999 pesos en efectivo', raw: 999, options: [999, 999000] },
+      { q: 'gasté 500 en pan con efectivo', raw: 500, options: [500, 500000] },
+      { q: 'gasté 900 en pan con efectivo', raw: 900, options: [900, 900000] },
+      { q: '$900', raw: 900, options: [900, 900000] },
+      { q: '900 pesos', raw: 900, options: [900, 900000] },
+      { q: 'pagué novecientos en pan con efectivo', raw: 900, options: [900, 900000] },
+    ];
+    for (const tc of ambiguousCases) {
+      const money = parseMoneyAmount(tc.q);
+      assert.equal(money.amount, null, `Expected null amount for ambiguous "${tc.q}"`);
+      assert.deepEqual(money.ambiguousAmount, { rawValue: tc.raw, options: tc.options }, `ambiguousAmount mismatch for "${tc.q}"`);
+
+      const parsed = parseUtterance(tc.q, { now: FIXED_NOW, accounts: DEFAULT_ACCOUNTS });
+      assert.equal(parsed.items.length, 1);
+      assert.equal(parsed.items[0].amount, null);
+      assert.equal(parsed.items[0].needsAmount, true);
+      assert.equal(parsed.items[0].amountPromptReason, 'ambiguous_amount');
+      assert.deepEqual(parsed.items[0].amountCandidates, tc.options);
+    }
+
+    const multi = parseUtterance('gasté 900 en pan y 3 en bus', { now: FIXED_NOW, accounts: DEFAULT_ACCOUNTS });
+    assert.equal(multi.items.length, 2);
+    assert.equal(multi.items[0].amount, null);
+    assert.equal(multi.items[0].amountPromptReason, 'ambiguous_amount');
+    assert.deepEqual(multi.items[0].amountCandidates, [900, 900000]);
+    assert.equal(multi.items[1].amount, 3000);
 
     const bus = parseUtterance('gasté 3 en bus', { now: FIXED_NOW, accounts: DEFAULT_ACCOUNTS });
     assert.equal(bus.items[0].amount, 3000);
@@ -369,19 +408,33 @@ describe('sub-1000 pesos shorthand, luquitas/barras slang, quantities, and dates
     assert.equal(rMultiQty.items[0].amount, 8000);
   });
 
-  it('never turns dates into amounts', () => {
+  it('never turns dates or bill days ("del 15" / "el 15") into amounts', () => {
     const dateCases = [
       { q: 'hace 3 días compré café con Nequi', amount: null, date: '2026-12-23' },
       { q: 'el 5 de marzo compré café con Nequi', amount: null, date: '2026-03-05' },
       { q: 'el 15/03 compré café con Nequi', amount: null, date: '2026-03-15' },
       { q: 'hace 2 semanas compré café con Nequi', amount: null, date: '2026-12-12' },
       { q: 'el 3 de marzo gasté 3 en bus con Nequi', amount: 3000, date: '2026-03-03' },
+      { q: 'pagué el recibo del agua del 15 con Bancolombia', amount: null, needsAmount: true, amountPromptReason: 'missing_amount', date: '2026-12-15', categoryId: 'servicios', accountId: 'banco' },
+      { q: 'pagué la factura el 15 con Nequi', amount: null, needsAmount: true, date: '2026-12-15', categoryId: 'servicios', accountId: 'nequi' },
+      { q: 'pagué la cuota del 15 con Bancolombia', amount: null, needsAmount: true, date: '2026-12-15', accountId: 'banco' },
+      { q: 'pagué la cuota de la tarjeta Nu el 15 desde Nequi', type: 'transfer', amount: null, needsAmount: true, date: '2026-12-15', accountId: 'nequi', toAccountId: 'tc_nu' },
+      { q: 'ayer pagué el recibo del 15 con Bancolombia', amount: null, needsAmount: true, date: '2026-12-25', accountId: 'banco' },
+      { q: 'pagué la factura el 15 por 80 con Nequi', amount: 80000, date: '2026-12-15', accountId: 'nequi' },
+      { q: 'pagué el recibo del agua del 15 por 65 mil con Bancolombia', amount: 65000, date: '2026-12-15', accountId: 'banco' },
     ];
     for (const tc of dateCases) {
       const res = parseUtterance(tc.q, { now: FIXED_NOW, accounts: DEFAULT_ACCOUNTS });
       assert.equal(res.items.length, 1, `Expected 1 item for "${tc.q}"`);
-      assert.equal(res.items[0].amount, tc.amount, `amount mismatch for "${tc.q}"`);
-      assert.equal(res.items[0].date, tc.date, `date mismatch for "${tc.q}"`);
+      const item = res.items[0];
+      assert.equal(item.amount, tc.amount, `amount mismatch for "${tc.q}"`);
+      assert.equal(item.date, tc.date, `date mismatch for "${tc.q}"`);
+      if (tc.type) assert.equal(item.type, tc.type, `type mismatch for "${tc.q}"`);
+      if (tc.needsAmount) assert.equal(item.needsAmount, true, `needsAmount mismatch for "${tc.q}"`);
+      if (tc.amountPromptReason) assert.equal(item.amountPromptReason, tc.amountPromptReason, `amountPromptReason mismatch for "${tc.q}"`);
+      if (tc.categoryId) assert.equal(item.categoryId, tc.categoryId, `categoryId mismatch for "${tc.q}"`);
+      if (tc.accountId) assert.equal(item.accountId, tc.accountId, `accountId mismatch for "${tc.q}"`);
+      if (tc.toAccountId) assert.equal(item.toAccountId, tc.toAccountId, `toAccountId mismatch for "${tc.q}"`);
     }
   });
 });

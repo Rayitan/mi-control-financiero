@@ -20,16 +20,54 @@ const LABEL_TO_TYPE = {
   transfer: 'transfer',
 };
 
+function sanitizeFormulaValue(str) {
+  return /^[=+\-@\t\r]/.test(str) ? `'${str}` : str;
+}
+
 function escapeCSVField(value) {
-  const str = String(value ?? '');
-  if (/[",\r\n]/.test(str)) {
+  const str = sanitizeFormulaValue(String(value ?? ''));
+  if (/[",;\r\n]/.test(str)) {
     return `"${str.replace(/"/g, '""')}"`;
   }
   return str;
 }
 
 /**
- * Export transactions to RFC 4180 CSV with UTF-8 BOM for clean Excel opening in Spanish.
+ * Detect ',' vs ';' delimiter (Excel in Spanish CO commonly exports semicolon-delimited CSV).
+ */
+export function detectCSVDelimiter(rawText) {
+  const text = String(rawText || '').replace(/^\uFEFF/, '');
+  const firstLine = text.split(/\r\n|\n|\r/).find((line) => line.trim() !== '') || '';
+  let inQuotes = false;
+  let commas = 0;
+  let semis = 0;
+  for (let i = 0; i < firstLine.length; i += 1) {
+    const ch = firstLine[i];
+    if (ch === '"') {
+      if (inQuotes && firstLine[i + 1] === '"') i += 1;
+      else inQuotes = !inQuotes;
+    } else if (!inQuotes) {
+      if (ch === ',') commas += 1;
+      else if (ch === ';') semis += 1;
+    }
+  }
+  return semis > commas ? ';' : ',';
+}
+
+function txFingerprint(tx) {
+  return [
+    tx.date || '',
+    tx.type || '',
+    String(Math.round(Number(tx.amount) || 0)),
+    tx.accountId || '',
+    tx.type === 'transfer' ? (tx.toAccountId || '') : '',
+    tx.type === 'transfer' ? TRANSFER_CATEGORY_ID : (tx.categoryId || ''),
+    normalizeText(tx.note || ''),
+  ].join('|');
+}
+
+/**
+ * Export transactions to RFC 4180 CSV with UTF-8 BOM and formula-injection neutralization.
  */
 export function exportTransactionsToCSV(transactions = [], { categoriesMap = {}, accountsMap = {} } = {}) {
   const sorted = [...transactions].sort((a, b) => {
@@ -63,10 +101,11 @@ export function exportTransactionsToCSV(transactions = [], { categoriesMap = {},
 }
 
 /**
- * Parse RFC 4180 CSV string into array of row arrays.
+ * Parse RFC 4180 CSV string (auto-detecting ',' or ';') into array of row arrays.
  */
-export function parseCSVRows(rawText) {
+export function parseCSVRows(rawText, delimiter = null) {
   const text = String(rawText || '').replace(/^\uFEFF/, '');
+  const sep = delimiter === ';' || delimiter === ',' ? delimiter : detectCSVDelimiter(text);
   const rows = [];
   let row = [];
   let field = '';
@@ -87,7 +126,7 @@ export function parseCSVRows(rawText) {
       }
     } else if (ch === '"') {
       inQuotes = true;
-    } else if (ch === ',') {
+    } else if (ch === sep) {
       row.push(field);
       field = '';
     } else if (ch === '\r') {
@@ -132,12 +171,16 @@ function findCategoryId(label, type, categories) {
 }
 
 /**
- * Parse CSV exported by Mis Finanzas back into transaction objects with row-level error reporting.
+ * Parse CSV exported by Mis Finanzas (',' or ';') back into transaction objects
+ * with row-level error reporting, unknown account warnings, and duplicate skipping.
  */
-export function parseTransactionsFromCSV(csvText, { categories = [], accounts = [] } = {}) {
+export function parseTransactionsFromCSV(
+  csvText,
+  { categories = [], accounts = [], existingTransactions = [] } = {}
+) {
   const rows = parseCSVRows(csvText);
   if (rows.length === 0) {
-    return { transactions: [], errors: ['El archivo CSV está vacío.'] };
+    return { transactions: [], errors: ['El archivo CSV está vacío.'], warnings: [], skippedDuplicates: 0 };
   }
 
   const headerNorm = rows[0].map((h) => normalizeText(h));
@@ -156,6 +199,9 @@ export function parseTransactionsFromCSV(csvText, { categories = [], accounts = 
 
   const transactions = [];
   const errors = [];
+  const warnings = [];
+  let skippedDuplicates = 0;
+  const seenFingerprints = new Set(existingTransactions.map(txFingerprint));
   const nowISO = new Date().toISOString();
 
   for (let i = startIndex; i < rows.length; i += 1) {
@@ -167,7 +213,8 @@ export function parseTransactionsFromCSV(csvText, { categories = [], accounts = 
     const rawCategory = colIdx.category >= 0 ? String(r[colIdx.category] ?? '').trim() : '';
     const rawAccount = colIdx.account >= 0 ? String(r[colIdx.account] ?? '').trim() : '';
     const rawToAccount = colIdx.toAccount >= 0 ? String(r[colIdx.toAccount] ?? '').trim() : '';
-    const note = colIdx.note >= 0 ? String(r[colIdx.note] ?? '').trim() : '';
+    const rawNote = colIdx.note >= 0 ? String(r[colIdx.note] ?? '').trim() : '';
+    const note = rawNote.replace(/^'(?=[=+\-@\t\r])/, '');
 
     if (!isValidISODate(date)) {
       errors.push(`Fila ${rowNumber}: fecha inválida ("${date}"). Usa formato AAAA-MM-DD.`);
@@ -186,7 +233,15 @@ export function parseTransactionsFromCSV(csvText, { categories = [], accounts = 
       continue;
     }
 
-    const accountId = findAccountId(rawAccount, accounts) || (accounts[0]?.id || 'efectivo');
+    const matchedAccount = findAccountId(rawAccount, accounts);
+    const fallbackAccount = accounts[0]?.id || 'efectivo';
+    const accountId = matchedAccount || fallbackAccount;
+    if (rawAccount && !matchedAccount) {
+      warnings.push(
+        `Fila ${rowNumber}: cuenta "${rawAccount}" no reconocida; se asignó "${accounts[0]?.name || fallbackAccount}".`
+      );
+    }
+
     let toAccountId = null;
     let categoryId = TRANSFER_CATEGORY_ID;
 
@@ -200,8 +255,7 @@ export function parseTransactionsFromCSV(csvText, { categories = [], accounts = 
       categoryId = findCategoryId(rawCategory, type, categories);
     }
 
-    transactions.push({
-      id: `tx_csv_${Date.now()}_${i}_${Math.random().toString(36).slice(2, 6)}`,
+    const candidate = {
       type,
       amount,
       categoryId,
@@ -209,10 +263,21 @@ export function parseTransactionsFromCSV(csvText, { categories = [], accounts = 
       toAccountId,
       date,
       note: note.slice(0, 200),
+    };
+    const fp = txFingerprint(candidate);
+    if (seenFingerprints.has(fp)) {
+      skippedDuplicates += 1;
+      continue;
+    }
+    seenFingerprints.add(fp);
+
+    transactions.push({
+      id: `tx_csv_${Date.now()}_${i}_${Math.random().toString(36).slice(2, 6)}`,
+      ...candidate,
       createdAt: nowISO,
       updatedAt: nowISO,
     });
   }
 
-  return { transactions, errors };
+  return { transactions, errors, warnings, skippedDuplicates };
 }
